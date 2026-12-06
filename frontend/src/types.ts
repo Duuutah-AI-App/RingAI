@@ -110,6 +110,8 @@ export interface Restaurant {
   plan?: string;
   billing_status?: string;
   trial_ends_at?: string;
+  /** A downgrade scheduled for the end of the current billing period. */
+  pending_plan_change?: { plan: string; effective_at: string } | null;
   monthly_call_count?: number;
   monthly_call_limit?: number;
   ai_containment_rate?: number;

@@ -179,6 +179,10 @@ export const createBillingCheckout = (payload: unknown) => api.post(`/billing/cr
 
 export const createBillingPortal = (payload: unknown) => api.post(`/billing/portal`, payload);
 
+// Changes the plan of the existing subscription (never creates a new one).
+export const changeBillingPlan = (payload: { restaurant_id: string; plan: string }) =>
+  api.post(`/billing/change-plan`, payload);
+
 export const getInvoices = (restaurantId: string) => api.get(`/billing/invoices`, { params: { restaurant_id: restaurantId } });
 
 export const getSquareConnectUrl = (restaurantId?: string | null) =>

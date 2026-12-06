@@ -728,8 +728,15 @@ class RestaurantSelection(BaseModel):
 class BillingCheckoutRequest(BaseModel):
     restaurant_id: str
     plan: Optional[str] = None
+    # Accepted for backward compatibility but never used: the price always comes
+    # from the server's configuration for the selected plan.
     price_id: Optional[str] = None
     source: Optional[str] = None
+
+
+class BillingChangePlanRequest(BaseModel):
+    restaurant_id: str
+    plan: str
 
 
 class TelnyxProvisionRequest(BaseModel):
@@ -5518,6 +5525,112 @@ async def telnyx_media_stream(websocket: WebSocket):
 # BILLING / INTEGRATIONS
 # ============================================================
 
+# ── Subscription billing helpers ──────────────────────────────────────────────
+# A restaurant has at most one Stripe subscription. Every status below except
+# canceled/incomplete_expired means a subscription still exists for the customer,
+# so a new checkout must not create a second one.
+LIVE_SUBSCRIPTION_STATUSES = {"trialing", "active", "past_due", "unpaid", "incomplete", "paused"}
+PAYMENT_ISSUE_STATUSES = {"past_due", "unpaid", "incomplete", "paused"}
+PLAN_RANK = {"STARTER": 1, "PRO": 2}
+BILLING_LOCK_SECONDS = 60
+
+
+def _billing_collections():
+    return [db.restaurants, db.clinics, db.salons, db.home_services, db.legal]
+
+
+def _configured_price_for_plan(plan_name: str) -> Optional[str]:
+    """The server-configured Stripe price for a plan. Never taken from the client."""
+    return os.environ.get(PLAN_CONFIG[plan_name]["price_env"]) or os.environ.get("STRIPE_DEFAULT_PRICE_ID")
+
+
+def _billing_conflict(code: str, message: str) -> HTTPException:
+    """409 with a human-readable detail and a machine-readable X-Billing-Code."""
+    return HTTPException(status_code=409, detail=message, headers={"X-Billing-Code": code})
+
+
+def _stripe_unavailable(action: str, exc: Exception) -> HTTPException:
+    logger.error(f"[Billing] Stripe call failed while {action}: {type(exc).__name__}: {exc}")
+    return HTTPException(
+        status_code=502,
+        detail="We couldn't reach Stripe to check your subscription. Nothing was changed — please try again.",
+    )
+
+
+def _sub_status(sub) -> str:
+    return (sub.get("status") or "").lower()
+
+
+def _sub_items(sub) -> list:
+    return list(((sub.get("items") or {}).get("data")) or [])
+
+
+def _price_id(price) -> Optional[str]:
+    return price.get("id") if isinstance(price, dict) else price
+
+
+async def _list_customer_subscriptions(customer_id: str) -> list:
+    """Every subscription of the customer, in any status, across all pages."""
+    def _fetch():
+        page = stripe.Subscription.list(customer=customer_id, status="all", limit=100)
+        return list(page.auto_paging_iter())
+    return await asyncio.to_thread(_fetch)
+
+
+async def _expire_open_checkout_sessions(customer_id: str) -> None:
+    """Expire the customer's still-open Checkout Sessions so that at most one
+    (the one about to be created) can ever be completed."""
+    def _expire_all():
+        page = stripe.checkout.Session.list(customer=customer_id, status="open", limit=100)
+        for session in page.auto_paging_iter():
+            stripe.checkout.Session.expire(session["id"])
+    await asyncio.to_thread(_expire_all)
+
+
+async def _acquire_billing_lock(restaurant_id: str):
+    """Short-lived per-restaurant lock so concurrent billing requests (double
+    clicks, two tabs) can't both pass the "no subscription yet" check. Returns
+    the collection holding the restaurant, or None if a request is in flight."""
+    now = datetime.now(timezone.utc)
+    for coll in _billing_collections():
+        claimed = await coll.find_one_and_update(
+            {
+                "id": restaurant_id,
+                "$or": [
+                    {"billing_lock_until": {"$exists": False}},
+                    {"billing_lock_until": None},
+                    {"billing_lock_until": {"$lt": now.isoformat()}},
+                ],
+            },
+            {"$set": {"billing_lock_until": (now + timedelta(seconds=BILLING_LOCK_SECONDS)).isoformat()}},
+        )
+        if claimed:
+            return coll
+    return None
+
+
+async def _release_billing_lock(coll, restaurant_id: str) -> None:
+    await coll.update_one({"id": restaurant_id}, {"$unset": {"billing_lock_until": ""}})
+
+
+def _raise_for_existing_subscription(live_subs: list, plan_name: str):
+    """A customer that already has a subscription must change plans instead of
+    starting a second subscription."""
+    if any(_sub_status(s) in PAYMENT_ISSUE_STATUSES for s in live_subs):
+        raise _billing_conflict(
+            "payment_issue",
+            "Your subscription has a payment problem. Update your payment method in "
+            "Manage Subscription instead of starting a new plan.",
+        )
+    current_prices = {_price_id(i.get("price")) for s in live_subs for i in _sub_items(s)}
+    if _configured_price_for_plan(plan_name) in current_prices:
+        raise _billing_conflict("already_subscribed", f"You're already on the {plan_name.title()} plan.")
+    raise _billing_conflict(
+        "use_plan_change",
+        "You already have a subscription. Use Switch plan to change it — a new subscription won't be created.",
+    )
+
+
 @api_router.post("/billing/create-checkout-session")
 async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[str, Any] = Depends(get_current_user)):
     restaurant = await ensure_restaurant_access(payload.restaurant_id, user)
@@ -5525,51 +5638,232 @@ async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[st
     if not stripe.api_key:
         raise HTTPException(status_code=400, detail="Stripe is not configured")
 
-    # Resolve plan -> price ID
+    # Resolve plan -> price ID (server configuration only; payload.price_id is ignored)
     plan_name = (payload.plan or "starter").upper()
     if plan_name not in PLAN_CONFIG:
         raise HTTPException(status_code=400, detail=f"Invalid plan: {plan_name}. Valid plans: {', '.join(PLAN_CONFIG.keys())}")
 
     price_env_key = PLAN_CONFIG[plan_name]["price_env"]
-    price_id = payload.price_id or os.environ.get(price_env_key) or os.environ.get("STRIPE_DEFAULT_PRICE_ID")
+    price_id = _configured_price_for_plan(plan_name)
     if not price_id:
         raise HTTPException(status_code=400, detail=f"Stripe price not configured for {plan_name}. Set {price_env_key} env var.")
+    if payload.price_id and payload.price_id != price_id:
+        logger.warning(f"[Billing] Ignoring client-supplied price_id for restaurant {restaurant['id']}")
 
-    frontend_url = get_frontend_url()
+    lock_coll = await _acquire_billing_lock(restaurant["id"])
+    if lock_coll is None:
+        raise _billing_conflict("billing_in_progress", "A billing request is already in progress. Please wait a moment and try again.")
+    try:
+        restaurant = await lock_coll.find_one({"id": restaurant["id"]}, {"_id": 0}) or restaurant
+        frontend_url = get_frontend_url()
+        customer_id = restaurant.get("stripe_customer_id")
+        had_subscription = bool(restaurant.get("subscription_started_at"))
 
-    customer_id = restaurant.get("stripe_customer_id")
-    if not customer_id:
-        customer = await asyncio.to_thread(
-            stripe.Customer.create,
-            email=restaurant.get("billing_email") or restaurant.get("owner_email"),
-            name=restaurant.get("owner_name") or restaurant.get("name"),
-            metadata={"restaurant_id": restaurant["id"]},
+        if customer_id:
+            # Stripe is the source of truth: fail closed if it can't be checked,
+            # rather than risk creating a second subscription.
+            try:
+                subscriptions = await _list_customer_subscriptions(customer_id)
+            except Exception as e:
+                raise _stripe_unavailable("listing subscriptions", e)
+            live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
+            if live:
+                _raise_for_existing_subscription(live, plan_name)
+            if any(_sub_status(s) != "incomplete_expired" for s in subscriptions):
+                had_subscription = True
+            try:
+                await _expire_open_checkout_sessions(customer_id)
+            except Exception as e:
+                raise _stripe_unavailable("expiring earlier checkout sessions", e)
+        else:
+            customer = await asyncio.to_thread(
+                stripe.Customer.create,
+                email=restaurant.get("billing_email") or restaurant.get("owner_email"),
+                name=restaurant.get("owner_name") or restaurant.get("name"),
+                metadata={"restaurant_id": restaurant["id"]},
+            )
+            customer_id = customer["id"]
+            await lock_coll.update_one(
+                {"id": restaurant["id"]},
+                {"$set": {"stripe_customer_id": customer_id, "billing_status": "pending"}}
+            )
+
+        is_onboarding = payload.source == "onboarding"
+        success_path = "/dashboard?billing=success" if is_onboarding else "/dashboard/billing?billing=success"
+        cancel_path = "/onboarding?billing=cancelled" if is_onboarding else "/dashboard/billing?billing=cancelled"
+
+        # One free trial per restaurant: returning customers start paid immediately.
+        offer_trial = not had_subscription
+        subscription_data: Dict[str, Any] = {"metadata": {"restaurant_id": restaurant["id"], "plan": plan_name}}
+        if offer_trial:
+            subscription_data["trial_period_days"] = 7
+
+        session = await asyncio.to_thread(
+            stripe.checkout.Session.create,
+            mode="subscription",
+            customer=customer_id,
+            line_items=[{"price": price_id, "quantity": 1}],
+            success_url=f"{frontend_url}{success_path}",
+            cancel_url=f"{frontend_url}{cancel_path}",
+            metadata={"restaurant_id": restaurant["id"], "plan": plan_name, "trial": "1" if offer_trial else "0"},
+            subscription_data=subscription_data,
+            allow_promotion_codes=True,
         )
-        customer_id = customer["id"]
-        _m = await db.memberships.find_one({"restaurant_id": restaurant["id"], "user_id": user["id"]}, {"_id": 0})
-        _bt = _m.get("business_type", "restaurant") if _m else "restaurant"
-        await get_business_collection(_bt).update_one(
-            {"id": restaurant["id"]},
-            {"$set": {"stripe_customer_id": customer_id, "billing_status": "pending"}}
-        )
-
-    is_onboarding = payload.source == "onboarding"
-    success_path = "/dashboard?billing=success" if is_onboarding else "/billing?billing=success"
-    cancel_path = "/onboarding?billing=cancelled" if is_onboarding else "/billing?billing=cancelled"
-
-    session = await asyncio.to_thread(
-        stripe.checkout.Session.create,
-        mode="subscription",
-        customer=customer_id,
-        line_items=[{"price": price_id, "quantity": 1}],
-        success_url=f"{frontend_url}{success_path}",
-        cancel_url=f"{frontend_url}{cancel_path}",
-        metadata={"restaurant_id": restaurant["id"], "plan": plan_name},
-        subscription_data={"trial_period_days": 7},
-        allow_promotion_codes=True,
-    )
+    finally:
+        await _release_billing_lock(lock_coll, restaurant["id"])
 
     return {"checkout_url": session.url}
+
+
+def _schedule_phase_items(phase) -> list:
+    return [
+        {"price": _price_id(item.get("price")), "quantity": item.get("quantity") or 1}
+        for item in (phase.get("items") or [])
+    ]
+
+
+@api_router.post("/billing/change-plan")
+async def change_billing_plan(payload: BillingChangePlanRequest, user: Dict[str, Any] = Depends(get_current_user)):
+    """Change the plan of the restaurant's existing subscription.
+
+    Upgrades apply immediately with proration (charged now; if the charge fails
+    the change is not applied). Downgrades are scheduled for the end of the
+    current billing period. During a trial the trial end is preserved and
+    nothing is charged. Choosing the current plan while a downgrade is pending
+    cancels that downgrade. Never creates a new subscription.
+    """
+    restaurant = await ensure_restaurant_access(payload.restaurant_id, user)
+    if not stripe.api_key:
+        raise HTTPException(status_code=400, detail="Stripe is not configured")
+
+    target_plan = (payload.plan or "").upper()
+    if target_plan not in PLAN_CONFIG:
+        raise HTTPException(status_code=400, detail=f"Invalid plan: {target_plan}. Valid plans: {', '.join(PLAN_CONFIG.keys())}")
+    target_price = _configured_price_for_plan(target_plan)
+    if not target_price:
+        raise HTTPException(status_code=400, detail=f"Stripe price not configured for {target_plan}.")
+    customer_id = restaurant.get("stripe_customer_id")
+    if not customer_id:
+        raise _billing_conflict("no_subscription", "You don't have a subscription yet. Choose Get Started to subscribe.")
+
+    lock_coll = await _acquire_billing_lock(restaurant["id"])
+    if lock_coll is None:
+        raise _billing_conflict("billing_in_progress", "A billing request is already in progress. Please wait a moment and try again.")
+    try:
+        try:
+            subscriptions = await _list_customer_subscriptions(customer_id)
+        except Exception as e:
+            raise _stripe_unavailable("listing subscriptions", e)
+        live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
+        if not live:
+            raise _billing_conflict("no_subscription", "You don't have an active subscription. Choose Get Started to subscribe.")
+        if len(live) > 1:
+            logger.error(f"[Billing] {restaurant['id']} has {len(live)} live subscriptions — plan change refused")
+            raise _billing_conflict(
+                "multiple_subscriptions",
+                "Your account has more than one subscription. Please contact support so we can fix it before changing plans.",
+            )
+        sub = live[0]
+        status = _sub_status(sub)
+        if status in PAYMENT_ISSUE_STATUSES:
+            raise _billing_conflict("payment_issue", "Update your payment method in Manage Subscription before changing plans.")
+        items = _sub_items(sub)
+        if len(items) != 1:
+            raise _billing_conflict("unsupported_subscription", "This subscription can't be changed here. Please contact support.")
+        item = items[0]
+        current_price = _price_id(item.get("price"))
+        current_plan = get_price_id_to_plan_map().get(current_price)
+        schedule_id = sub.get("schedule")
+        schedule_id = schedule_id.get("id") if isinstance(schedule_id, dict) else schedule_id
+
+        if current_price == target_price:
+            if schedule_id:
+                # Staying on the current plan cancels a pending downgrade.
+                try:
+                    await asyncio.to_thread(stripe.SubscriptionSchedule.release, schedule_id)
+                except Exception as e:
+                    raise _stripe_unavailable("cancelling the scheduled downgrade", e)
+                await lock_coll.update_one({"id": restaurant["id"]}, {"$unset": {"pending_plan_change": ""}})
+                return {"status": "downgrade_canceled", "plan": target_plan}
+            raise _billing_conflict("already_on_plan", f"You're already on the {target_plan.title()} plan.")
+        if current_plan not in PLAN_RANK:
+            raise _billing_conflict("unsupported_subscription", "This subscription can't be changed here. Please contact support.")
+
+        if PLAN_RANK[target_plan] > PLAN_RANK[current_plan]:
+            # ── Upgrade: immediate, prorated ──
+            try:
+                if schedule_id:
+                    await asyncio.to_thread(stripe.SubscriptionSchedule.release, schedule_id)
+                params: Dict[str, Any] = {"items": [{"id": item["id"], "price": target_price}]}
+                if status == "trialing":
+                    # Keep the original trial end; nothing to prorate during a trial.
+                    params["proration_behavior"] = "none"
+                    params["trial_end"] = sub.get("trial_end")
+                else:
+                    # Charge the prorated difference now; if that payment fails the
+                    # change stays pending and the plan is not upgraded.
+                    params["proration_behavior"] = "always_invoice"
+                    params["payment_behavior"] = "pending_if_incomplete"
+                updated = await asyncio.to_thread(stripe.Subscription.modify, sub["id"], **params)
+            except Exception as e:
+                raise _stripe_unavailable("upgrading the subscription", e)
+            if updated.get("pending_update"):
+                raise HTTPException(
+                    status_code=402,
+                    detail="Your payment for the upgrade didn't go through, so your plan wasn't changed. Update your payment method and try again.",
+                )
+            await lock_coll.update_one(
+                {"id": restaurant["id"]},
+                {"$set": {"plan": target_plan, "monthly_call_limit": get_plan_features(target_plan)["monthly_call_limit"]},
+                 "$unset": {"pending_plan_change": ""}},
+            )
+            return {"status": "upgraded", "plan": target_plan}
+
+        # ── Downgrade: scheduled for the end of the current billing period ──
+        try:
+            if schedule_id:
+                schedule = await asyncio.to_thread(stripe.SubscriptionSchedule.retrieve, schedule_id)
+            else:
+                schedule = await asyncio.to_thread(stripe.SubscriptionSchedule.create, from_subscription=sub["id"])
+            current = schedule.get("current_phase") or {}
+            phases = schedule.get("phases") or []
+            phase = next((p for p in phases if p.get("start_date") == current.get("start_date")), phases[0] if phases else None)
+            if not phase or not phase.get("end_date"):
+                raise RuntimeError("subscription schedule has no current phase end")
+            current_phase: Dict[str, Any] = {
+                "items": _schedule_phase_items(phase),
+                "start_date": phase["start_date"],
+                "end_date": phase["end_date"],
+            }
+            trial_end = phase.get("trial_end")
+            if trial_end and trial_end >= phase["end_date"]:
+                current_phase["trial"] = True  # the whole current phase is the trial
+            elif trial_end:
+                current_phase["trial_end"] = trial_end
+            await asyncio.to_thread(
+                stripe.SubscriptionSchedule.modify,
+                schedule["id"],
+                end_behavior="release",
+                proration_behavior="none",
+                phases=[
+                    current_phase,
+                    # Plans are billed monthly; after this phase the schedule is
+                    # released and the subscription simply continues on the new price.
+                    {"items": [{"price": target_price, "quantity": 1}], "duration": {"interval": "month", "interval_count": 1}},
+                ],
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise _stripe_unavailable("scheduling the downgrade", e)
+        effective_at = datetime.fromtimestamp(phase["end_date"], tz=timezone.utc).isoformat()
+        await lock_coll.update_one(
+            {"id": restaurant["id"]},
+            {"$set": {"pending_plan_change": {"plan": target_plan, "effective_at": effective_at}}},
+        )
+        return {"status": "downgrade_scheduled", "plan": target_plan, "effective_at": effective_at}
+    finally:
+        await _release_billing_lock(lock_coll, restaurant["id"])
 
 
 class DisconnectStripeRequest(BaseModel):
@@ -5595,7 +5889,7 @@ async def create_billing_portal(payload: BillingPortalRequest, user: Dict[str, A
     frontend_url = get_frontend_url()
     portal_session = stripe.billing_portal.Session.create(
         customer=customer_id,
-        return_url=f"{frontend_url}/billing",
+        return_url=f"{frontend_url}/dashboard/billing",
     )
 
     return {"portal_url": portal_session.url}
@@ -5634,6 +5928,56 @@ async def get_plan_features_endpoint(restaurant_id: str, user: Dict[str, Any] = 
     restaurant = await ensure_restaurant_access(restaurant_id, user)
     plan = restaurant.get("plan", "STARTER")
     return {"plan": plan, "features": get_plan_features(plan)}
+
+
+async def _restaurants_for_stripe_customer(customer_id: Optional[str]) -> list:
+    """(collection, restaurant) pairs linked to a Stripe customer."""
+    if not customer_id:
+        return []
+    found = []
+    for coll in _billing_collections():
+        async for rest in coll.find({"stripe_customer_id": customer_id}, {"_id": 0}):
+            found.append((coll, rest))
+    return found
+
+
+def _stripe_event_applies(rest: dict, subscription_id: Optional[str]) -> bool:
+    """Whether a subscription/invoice event may change this restaurant's billing
+    state. Only the restaurant's own subscription counts; an event from another
+    subscription of the same customer (a duplicate, or an old one) is ignored
+    while the restaurant's subscription is live. With no subscription stored yet,
+    or only a dead one, the event's subscription is adopted — that is also how a
+    subscription event arriving before checkout.session.completed is handled."""
+    if not subscription_id:
+        return True  # legacy events without a subscription id
+    stored = rest.get("stripe_subscription_id")
+    if not stored or stored == subscription_id:
+        return True
+    return (rest.get("billing_status") or "").lower() not in LIVE_SUBSCRIPTION_STATUSES
+
+
+async def _stored_subscription_still_live(subscription_id: str) -> bool:
+    """Ask Stripe whether the restaurant's stored subscription is really still
+    live. The stored billing_status can be stale (e.g. a missed deletion
+    webhook). If Stripe can't be reached, assume it is live, so a new
+    subscription is flagged for review instead of silently replacing it."""
+    try:
+        sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id)
+    except Exception as e:
+        logger.warning(f"[Stripe] Could not verify stored subscription {subscription_id}: {type(e).__name__}")
+        return True
+    return _sub_status(sub) in LIVE_SUBSCRIPTION_STATUSES
+
+
+def _invoice_subscription_id(invoice: dict) -> Optional[str]:
+    """Subscription id of an invoice, for both pre- and post-2025 API shapes."""
+    sub = invoice.get("subscription")
+    if isinstance(sub, dict):
+        sub = sub.get("id")
+    if not sub:
+        details = ((invoice.get("parent") or {}).get("subscription_details") or {})
+        sub = details.get("subscription")
+    return sub
 
 
 @api_router.post("/webhooks/stripe")
@@ -5756,32 +6100,67 @@ async def stripe_webhook(request: Request):
                     logger.warning(f"[Stripe] Payment SMS failed: {e}")
 
         elif checkout_mode == "subscription":
-            # --- SUBSCRIPTION CHECKOUT (with 7-day trial) ---
+            # --- SUBSCRIPTION CHECKOUT (7-day trial only on a first subscription) ---
             restaurant_id = meta.get("restaurant_id")
             subscription_id = data.get("subscription")
             customer_id = data.get("customer")
             plan_name = meta.get("plan", "STARTER")
             plan_features = get_plan_features(plan_name)
-            trial_ends_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            now_iso = datetime.now(timezone.utc).isoformat()
             if restaurant_id:
                 for _coll in all_collections:
-                    await _coll.update_one(
-                        {"id": restaurant_id},
-                        {"$set": {
-                            "stripe_customer_id": customer_id,
-                            "stripe_subscription_id": subscription_id,
-                            "billing_status": "trialing",
-                            "plan": plan_name,
-                            "monthly_call_limit": plan_features["monthly_call_limit"],
-                            "subscription_started_at": datetime.now(timezone.utc).isoformat(),
-                            "trial_ends_at": trial_ends_at,
-                            "is_active": True,
-                            "status": "active",
-                            "onboarding_step": 7,
-                            "onboarding_completed_at": datetime.now(timezone.utc).isoformat(),
-                        }}
-                    )
-                logger.info(f"[Stripe] Trial started: restaurant={restaurant_id}, plan={plan_name}, trial_ends={trial_ends_at}")
+                    rest = await _coll.find_one({"id": restaurant_id}, {"_id": 0})
+                    if not rest:
+                        continue
+                    stored = rest.get("stripe_subscription_id")
+                    activation = {
+                        "stripe_customer_id": customer_id,
+                        "is_active": True,
+                        "status": "active",
+                        "onboarding_step": 7,
+                        "onboarding_completed_at": now_iso,
+                    }
+                    if (
+                        stored
+                        and stored != subscription_id
+                        and (rest.get("billing_status") or "").lower() in LIVE_SUBSCRIPTION_STATUSES
+                        and await _stored_subscription_still_live(stored)
+                    ):
+                        # A second subscription completed while the restaurant already
+                        # has a live one. Keep the existing one; flag the duplicate.
+                        logger.error(
+                            f"[Stripe] DUPLICATE subscription {subscription_id} for restaurant {restaurant_id} "
+                            f"(existing {stored}) — not applied"
+                        )
+                        await _coll.update_one(
+                            {"id": restaurant_id},
+                            {"$addToSet": {"stripe_duplicate_subscription_ids": subscription_id}},
+                        )
+                        continue
+                    if stored == subscription_id:
+                        # customer.subscription.* already arrived and set the real
+                        # status, plan and trial end — don't overwrite them.
+                        if not rest.get("subscription_started_at"):
+                            activation["subscription_started_at"] = now_iso
+                        await _coll.update_one({"id": restaurant_id}, {"$set": activation})
+                        logger.info(f"[Stripe] Checkout completed (subscription already synced): restaurant={restaurant_id}")
+                        continue
+                    trial = meta.get("trial", "1") != "0"
+                    fields = {
+                        **activation,
+                        "stripe_subscription_id": subscription_id,
+                        "billing_status": "trialing" if trial else "active",
+                        "plan": plan_name,
+                        "monthly_call_limit": plan_features["monthly_call_limit"],
+                        "subscription_started_at": now_iso,
+                    }
+                    update: Dict[str, Any] = {"$set": fields}
+                    if trial:
+                        fields["trial_ends_at"] = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+                    else:
+                        update["$unset"] = {"trial_ends_at": ""}
+                    await _coll.update_one({"id": restaurant_id}, update)
+                    logger.info(f"[Stripe] Subscription started: restaurant={restaurant_id}, plan={plan_name}, trial={trial}")
 
     elif event_type in ("customer.subscription.updated", "customer.subscription.created"):
         subscription_id = data.get("id")
@@ -5801,51 +6180,68 @@ async def stripe_webhook(request: Request):
         if resolved_plan:
             update_fields["plan"] = resolved_plan
             update_fields["monthly_call_limit"] = get_plan_features(resolved_plan)["monthly_call_limit"]
+        if status == "trialing" and data.get("trial_end"):
+            update_fields["trial_ends_at"] = datetime.fromtimestamp(data["trial_end"], tz=timezone.utc).isoformat()
         # PL-02: detect a transition INTO a non-serviceable state so the
         # loss-of-service notice fires once (not on every repeated unpaid event).
         _suspend_states = {"unpaid", "canceled", "incomplete_expired"}
         _was_serviceable = False
-        if status in _suspend_states:
-            for _coll in all_collections:
-                _prior = await _coll.find_one(
-                    {"stripe_customer_id": customer_id}, {"billing_status": 1, "_id": 0}
+        _applied = False
+        for _coll, _rest in await _restaurants_for_stripe_customer(customer_id):
+            if not _stripe_event_applies(_rest, subscription_id):
+                logger.warning(
+                    f"[Stripe] Ignoring {event_type} for subscription {subscription_id}: restaurant "
+                    f"{_rest.get('id')} is on {_rest.get('stripe_subscription_id')}"
                 )
-                if _prior and (_prior.get("billing_status") or "").lower() not in _suspend_states:
-                    _was_serviceable = True
-                    break
-        for _coll in all_collections:
-            await _coll.update_one(
-                {"stripe_customer_id": customer_id},
-                {"$set": update_fields}
-            )
-        if status in _suspend_states and _was_serviceable:
+                continue
+            if status in _suspend_states and (_rest.get("billing_status") or "").lower() not in _suspend_states:
+                _was_serviceable = True
+            update: Dict[str, Any] = {"$set": update_fields}
+            pending = _rest.get("pending_plan_change") or {}
+            if resolved_plan and pending.get("plan") == resolved_plan:
+                update["$unset"] = {"pending_plan_change": ""}  # scheduled change took effect
+            await _coll.update_one({"id": _rest["id"]}, update)
+            _applied = True
+        if _applied and status in _suspend_states and _was_serviceable:
             await _notify_service_suspended(customer_id, reason=status)
         logger.info(f"[Stripe] Subscription {event_type}: customer={customer_id}, status={status}, plan={resolved_plan}")
 
     elif event_type == "customer.subscription.deleted":
         customer_id = data.get("customer")
-        # Check if within 7-day free cancellation window
-        for _coll in all_collections:
-            rest = await _coll.find_one({"stripe_customer_id": customer_id}, {"subscription_started_at": 1, "_id": 0})
-            if rest and rest.get("subscription_started_at"):
+        subscription_id = data.get("id")
+        _applied = False
+        for _coll, rest in await _restaurants_for_stripe_customer(customer_id):
+            # Ending a duplicate or old subscription must not cancel the
+            # restaurant's live one.
+            if not _stripe_event_applies(rest, subscription_id):
+                logger.warning(
+                    f"[Stripe] Ignoring deletion of subscription {subscription_id}: restaurant "
+                    f"{rest.get('id')} is on {rest.get('stripe_subscription_id')}"
+                )
+                continue
+            # Check if within 7-day free cancellation window
+            if rest.get("subscription_started_at"):
                 started = datetime.fromisoformat(rest["subscription_started_at"].replace("Z", "+00:00"))
                 days_active = (datetime.now(timezone.utc) - started).days
                 cancel_note = "free_cancellation" if days_active <= 7 else "standard_cancellation"
                 logger.info(f"[Stripe] Subscription canceled: customer={customer_id}, days_active={days_active}, {cancel_note}")
             await _coll.update_one(
-                {"stripe_customer_id": customer_id},
-                {"$set": {"billing_status": "canceled"}}
+                {"id": rest["id"]},
+                {"$set": {"billing_status": "canceled"}, "$unset": {"pending_plan_change": ""}}
             )
+            _applied = True
         # PL-02: cancellation is a one-shot event — fire the loss-of-service notice.
-        await _notify_service_suspended(customer_id, reason="canceled")
+        if _applied:
+            await _notify_service_suspended(customer_id, reason="canceled")
 
     elif event_type == "invoice.payment_failed":
         customer_id = data.get("customer")
-        for _coll in all_collections:
-            await _coll.update_one(
-                {"stripe_customer_id": customer_id},
-                {"$set": {"billing_status": "past_due"}}
-            )
+        subscription_id = _invoice_subscription_id(data)
+        for _coll, rest in await _restaurants_for_stripe_customer(customer_id):
+            if not _stripe_event_applies(rest, subscription_id):
+                logger.warning(f"[Stripe] Ignoring failed invoice of subscription {subscription_id} for {rest.get('id')}")
+                continue
+            await _coll.update_one({"id": rest["id"]}, {"$set": {"billing_status": "past_due"}})
         logger.warning(f"[Stripe] Payment failed for customer {customer_id}")
 
     elif event_type in ("invoice.paid", "invoice.payment_succeeded"):
@@ -5854,11 +6250,17 @@ async def stripe_webhook(request: Request):
         # monthly counter resets — otherwise paying tenants are over-billed for
         # overage from month 2.
         customer_id = data.get("customer")
-        for _coll in all_collections:
-            await _coll.update_one(
-                {"stripe_customer_id": customer_id},
-                {"$set": {"billing_status": "active", "monthly_call_count": 0}}
-            )
+        subscription_id = _invoice_subscription_id(data)
+        for _coll, rest in await _restaurants_for_stripe_customer(customer_id):
+            if not _stripe_event_applies(rest, subscription_id):
+                logger.warning(f"[Stripe] Ignoring paid invoice of subscription {subscription_id} for {rest.get('id')}")
+                continue
+            fields: Dict[str, Any] = {"monthly_call_count": 0}
+            # A paid invoice recovers a payment problem. It must not turn a trial
+            # into "active": Stripe sends a $0 invoice.paid when a trial starts.
+            if (rest.get("billing_status") or "").lower() in PAYMENT_ISSUE_STATUSES:
+                fields["billing_status"] = "active"
+            await _coll.update_one({"id": rest["id"]}, {"$set": fields})
         logger.info(f"[Stripe] {event_type} for customer {customer_id} — call count reset")
 
     return JSONResponse({"received": True})

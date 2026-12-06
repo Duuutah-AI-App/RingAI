@@ -1,7 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import axios from "axios";
 import { useAppSession } from "@/context/AppSessionContext";
-import { createBillingCheckout, createBillingPortal, getInvoices, getRestaurant, getRestaurantId } from "@/lib/api";
+import {
+  changeBillingPlan,
+  createBillingCheckout,
+  createBillingPortal,
+  getInvoices,
+  getRestaurant,
+  getRestaurantId,
+} from "@/lib/api";
 import { Separator } from "@/components/ui/separator";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   CreditCard,
   Check,
@@ -16,6 +35,7 @@ import {
 import { toast } from "sonner";
 import { getApiErrorMessage } from "@/lib/errors";
 import type { Restaurant, Invoice } from "@/types";
+import { deriveBillingState, planAction, type PlanAction } from "@/lib/billing";
 
 const plans = [
   {
@@ -57,12 +77,16 @@ const plans = [
   },
 ];
 
+const formatDate = (iso?: string | null) => (iso ? new Date(iso).toLocaleDateString() : "");
+
 const BillingPage = () => {
   const { activeRestaurant } = useAppSession();
   const [restaurant, setRestaurant] = useState<Restaurant | null>(null);
   const [loading, setLoading] = useState(true);
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [confirmPlan, setConfirmPlan] = useState<{ name: string; direction: "upgrade" | "downgrade" } | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const fetchRestaurant = useCallback(async () => {
     try {
@@ -82,6 +106,26 @@ const BillingPage = () => {
 
   useEffect(() => { fetchRestaurant(); }, [fetchRestaurant]);
 
+  // Returning from Stripe Checkout. The webhook may land a moment after the
+  // redirect, so refresh once more shortly afterwards.
+  useEffect(() => {
+    const result = searchParams.get("billing");
+    if (result !== "success" && result !== "cancelled") return;
+    if (result === "success") {
+      toast.success("Thanks! Your subscription is being activated.");
+    } else {
+      toast("Checkout canceled — you weren't charged.");
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete("billing");
+    setSearchParams(next, { replace: true });
+    if (result !== "success") return;
+    const timer = window.setTimeout(() => { fetchRestaurant(); }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [searchParams, setSearchParams, fetchRestaurant]);
+
+  const isConflict = (err: unknown) => axios.isAxiosError(err) && err.response?.status === 409;
+
   const handleUpgrade = async (planName: string) => {
     setUpgrading(planName);
     try {
@@ -98,9 +142,38 @@ const BillingPage = () => {
       window.location.href = url;
     } catch (err) {
       toast.error(getApiErrorMessage(err, "Failed to start checkout"));
+      if (isConflict(err)) fetchRestaurant(); // our view of the subscription was stale
     } finally {
       setUpgrading(null);
     }
+  };
+
+  const changePlan = async (planName: string) => {
+    setUpgrading(planName);
+    try {
+      const restaurantId = activeRestaurant?.id || getRestaurantId();
+      const res = await changeBillingPlan({ restaurant_id: restaurantId, plan: planName.toUpperCase() });
+      const result = res?.data || {};
+      if (result.status === "upgraded") {
+        toast.success(`You're now on the ${planName} plan.`);
+      } else if (result.status === "downgrade_scheduled") {
+        toast.success(`You'll switch to ${planName} on ${formatDate(result.effective_at)}.`);
+      } else if (result.status === "downgrade_canceled") {
+        toast.success(`Scheduled change canceled — you'll stay on ${planName}.`);
+      }
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Failed to change plan"));
+    } finally {
+      setUpgrading(null);
+      fetchRestaurant();
+    }
+  };
+
+  const onPlanClick = (planName: string, action: PlanAction) => {
+    if (action.kind === "checkout") return handleUpgrade(planName);
+    if (action.kind !== "change") return;
+    if (action.direction === "keep") return changePlan(planName);
+    setConfirmPlan({ name: planName, direction: action.direction });
   };
 
   const manageBilling = async () => {
@@ -123,8 +196,14 @@ const BillingPage = () => {
     );
   }
 
-  const currentPlan = restaurant?.plan || "Free";
-  const billingStatus = restaurant?.billing_status || "inactive";
+  const billing = deriveBillingState(restaurant);
+  const billingStatus = billing.status;
+  const currentPlanLabel = billing.currentPlan
+    ? plans.find((p) => p.name.toLowerCase() === billing.currentPlan)?.name || restaurant?.plan || "—"
+    : "No plan";
+  const pendingChange = billing.pendingPlan ? restaurant?.pending_plan_change : null;
+  const pendingPlanLabel = plans.find((p) => p.name.toLowerCase() === billing.pendingPlan)?.name || "";
+  const confirmTrial = billingStatus === "trialing";
   const trialEndsAt = restaurant?.trial_ends_at ? new Date(restaurant.trial_ends_at) : null;
   const trialDaysLeft = trialEndsAt ? Math.max(0, Math.ceil((trialEndsAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : 0;
   const callCount = restaurant?.monthly_call_count || 0;
@@ -134,12 +213,16 @@ const BillingPage = () => {
   const statusChip =
     billingStatus === "active" ? "b-success"
     : billingStatus === "trialing" ? "b-coral"
-    : billingStatus === "past_due" ? "bg-red-500/10 text-red-600"
+    : billing.paymentIssue ? "bg-red-500/10 text-red-600"
     : "b-muted";
   const statusLabel =
     billingStatus === "active" ? "Active"
     : billingStatus === "trialing" ? "Trial"
     : billingStatus === "past_due" ? "Past Due"
+    : billingStatus === "unpaid" ? "Unpaid"
+    : billingStatus === "incomplete" ? "Incomplete"
+    : billingStatus === "paused" ? "Paused"
+    : billingStatus === "canceled" ? "Canceled"
     : "Inactive";
 
   const usageFillBg =
@@ -170,7 +253,7 @@ const BillingPage = () => {
               <Zap className="w-4 h-4 text-coral" />
               <p className="text-xs text-ink-soft font-medium">Current Plan</p>
             </div>
-            <p className="text-xl font-display font-bold">{currentPlan}</p>
+            <p className="text-xl font-display font-bold" data-testid="current-plan-name">{currentPlanLabel}</p>
           </div>
           <div className="p-4 rounded-xl bg-[#FBF4EC]">
             <div className="flex items-center gap-2 mb-2">
@@ -197,13 +280,65 @@ const BillingPage = () => {
           </div>
         </div>
 
-        {billingStatus !== "active" && billingStatus !== "trialing" && (
-          <div className="flex items-center gap-3 p-4 rounded-xl bg-honey/10 border border-honey/25 mb-6">
+        {!billing.hasSubscription && (
+          <div className="flex items-center gap-3 p-4 rounded-xl bg-honey/10 border border-honey/25 mb-6" data-testid="billing-banner-none">
             <AlertCircle className="w-5 h-5 text-[#a26d0d] flex-shrink-0" />
             <div className="flex-1">
-              <p className="text-sm font-medium">No active subscription</p>
-              <p className="text-xs text-ink-soft">Choose a plan below to start using Duuutah AI</p>
+              {billingStatus === "canceled" ? (
+                <>
+                  <p className="text-sm font-medium">Your subscription has ended</p>
+                  <p className="text-xs text-ink-soft">Choose a plan below to resubscribe. Billing starts right away.</p>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-medium">No active subscription</p>
+                  <p className="text-xs text-ink-soft">Choose a plan below to start using Duuutah AI</p>
+                </>
+              )}
             </div>
+          </div>
+        )}
+
+        {billing.paymentIssue && (
+          <div className="flex items-center gap-3 p-4 rounded-xl bg-red-500/10 border border-red-500/25 mb-6 flex-wrap" data-testid="billing-banner-payment">
+            <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0" />
+            <div className="flex-1 min-w-[12rem]">
+              <p className="text-sm font-medium">
+                {billingStatus === "paused" ? "Your subscription is paused" : "We couldn't collect your last payment"}
+              </p>
+              <p className="text-xs text-ink-soft">
+                Update your payment method in Manage Subscription to keep your AI phone agent running. Plan changes are available once billing is back in good standing.
+              </p>
+            </div>
+            <button
+              onClick={manageBilling}
+              className="bg-coral hover:bg-coral-deep text-white px-4 py-2 rounded-xl text-sm font-semibold transition"
+              data-testid="update-payment-btn"
+            >
+              Update payment method
+            </button>
+          </div>
+        )}
+
+        {pendingChange && (
+          <div className="flex items-center gap-3 p-4 rounded-xl bg-[#FBF4EC] border border-line mb-6 flex-wrap" data-testid="billing-banner-pending">
+            <AlertCircle className="w-5 h-5 text-ink-soft flex-shrink-0" />
+            <div className="flex-1 min-w-[12rem]">
+              <p className="text-sm font-medium">
+                Switching to {pendingPlanLabel} on {formatDate(pendingChange.effective_at)}
+              </p>
+              <p className="text-xs text-ink-soft">
+                You keep {currentPlanLabel} features until then.
+              </p>
+            </div>
+            <button
+              onClick={() => changePlan(currentPlanLabel)}
+              disabled={upgrading !== null}
+              className="border border-line bg-[#FFFDF9] hover:border-ink/25 px-4 py-2 rounded-xl text-sm font-semibold transition disabled:opacity-50"
+              data-testid="keep-plan-btn"
+            >
+              Keep {currentPlanLabel}
+            </button>
           </div>
         )}
 
@@ -221,7 +356,9 @@ const BillingPage = () => {
       <div>
         <h3 className="font-display font-bold text-lg mb-4">Available Plans</h3>
         <div className="grid md:grid-cols-2 gap-6 max-w-3xl">
-          {plans.map((plan) => (
+          {plans.map((plan) => {
+            const action = planAction(plan.name, billing);
+            return (
             <div
               key={plan.name}
               className={`dash-card p-6 relative ${plan.popular ? "ring-2 ring-coral/40 shadow-[0_24px_60px_-32px_rgba(232,80,46,0.45)]" : ""}`}
@@ -259,8 +396,8 @@ const BillingPage = () => {
                     ? "bg-coral hover:bg-coral-deep text-white"
                     : "border border-line bg-[#FFFDF9] hover:border-ink/25"
                 }`}
-                onClick={() => handleUpgrade(plan.name)}
-                disabled={upgrading === plan.name || currentPlan.toLowerCase() === plan.name.toLowerCase()}
+                onClick={() => onPlanClick(plan.name, action)}
+                disabled={upgrading !== null || action.kind === "disabled"}
                 data-testid={`upgrade-${plan.name.toLowerCase()}-btn`}
               >
                 {upgrading === plan.name ? (
@@ -268,16 +405,45 @@ const BillingPage = () => {
                     <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                     Processing...
                   </>
-                ) : currentPlan.toLowerCase() === plan.name.toLowerCase() ? (
-                  "Current Plan"
                 ) : (
-                  "Get Started"
+                  action.label
                 )}
               </button>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
+
+      <AlertDialog open={confirmPlan !== null} onOpenChange={(open) => { if (!open) setConfirmPlan(null); }}>
+        <AlertDialogContent data-testid="change-plan-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirmPlan?.direction === "upgrade" ? `Upgrade to ${confirmPlan?.name}?` : `Switch to ${confirmPlan?.name}?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmPlan?.direction === "upgrade"
+                ? confirmTrial
+                  ? `${confirmPlan?.name} features start now. Your free trial still ends on ${formatDate(restaurant?.trial_ends_at)}, and you'll be billed the ${confirmPlan?.name} price after that.`
+                  : `${confirmPlan?.name} features start now. You'll be charged the prorated difference for the rest of this billing period today.`
+                : `You'll keep ${currentPlanLabel} until the end of your current billing period, then move to ${confirmPlan?.name}. You won't be charged anything now.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-testid="confirm-change-plan-btn"
+              onClick={() => {
+                const target = confirmPlan;
+                setConfirmPlan(null);
+                if (target) changePlan(target.name);
+              }}
+            >
+              {confirmPlan?.direction === "upgrade" ? "Upgrade" : "Schedule switch"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Trial Status */}
       {billingStatus === "trialing" && trialEndsAt && (

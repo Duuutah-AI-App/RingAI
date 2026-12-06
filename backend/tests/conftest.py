@@ -389,6 +389,19 @@ def stripe_sdk_mock(monkeypatch):
         "oauth_token": [],
         "oauth_deauthorize": [],
         "webhook_construct": [],
+        # Subscription management (defaults: the customer has no subscriptions
+        # and no open checkout sessions; tests override via calls["..."] data).
+        "subscription_list": [],
+        "subscriptions": [],
+        "checkout_session_list": [],
+        "open_checkout_sessions": [],
+        "checkout_session_expire": [],
+        "subscription_modify": [],
+        "subscription_retrieve": [],
+        "schedule_create": [],
+        "schedule_retrieve": [],
+        "schedule_modify": [],
+        "schedule_release": [],
     }
 
     class _Obj(dict):
@@ -434,6 +447,44 @@ def stripe_sdk_mock(monkeypatch):
         calls["oauth_deauthorize"].append(kw)
         return _Obj(stripe_user_id=kw.get("stripe_user_id"))
 
+    def _list_subscriptions(**kw):
+        calls["subscription_list"].append(kw)
+        return _Obj(data=list(calls["subscriptions"]), auto_paging_iter=lambda: iter(list(calls["subscriptions"])))
+
+    def _list_checkout_sessions(**kw):
+        calls["checkout_session_list"].append(kw)
+        sessions = list(calls["open_checkout_sessions"])
+        return _Obj(data=sessions, auto_paging_iter=lambda: iter(sessions))
+
+    def _expire_checkout_session(session_id, **kw):
+        calls["checkout_session_expire"].append(session_id)
+        return _Obj(id=session_id, status="expired")
+
+    def _retrieve_subscription(sub_id, **kw):
+        calls["subscription_retrieve"].append(sub_id)
+        status = calls.get("subscription_statuses", {}).get(sub_id, "active")
+        return _Obj(id=sub_id, status=status)
+
+    def _modify_subscription(sub_id, **kw):
+        calls["subscription_modify"].append({"id": sub_id, **kw})
+        return _Obj(id=sub_id, pending_update=None, **kw)
+
+    def _create_schedule(**kw):
+        calls["schedule_create"].append(kw)
+        return _Obj(id="sub_sched_test", **calls.get("schedule_object", {}))
+
+    def _retrieve_schedule(schedule_id, **kw):
+        calls["schedule_retrieve"].append(schedule_id)
+        return _Obj(id=schedule_id, **calls.get("schedule_object", {}))
+
+    def _modify_schedule(schedule_id, **kw):
+        calls["schedule_modify"].append({"id": schedule_id, **kw})
+        return _Obj(id=schedule_id, **kw)
+
+    def _release_schedule(schedule_id, **kw):
+        calls["schedule_release"].append(schedule_id)
+        return _Obj(id=schedule_id, status="released")
+
     def _construct_event(payload, sig_header, secret):
         calls["webhook_construct"].append({"payload": payload, "sig": sig_header})
         import json as _json
@@ -460,6 +511,15 @@ def stripe_sdk_mock(monkeypatch):
     monkeypatch.setattr(
         stripe.Webhook, "construct_event", _construct_event, raising=False
     )
+    monkeypatch.setattr(stripe.Subscription, "list", _list_subscriptions, raising=False)
+    monkeypatch.setattr(stripe.Subscription, "modify", _modify_subscription, raising=False)
+    monkeypatch.setattr(stripe.Subscription, "retrieve", _retrieve_subscription, raising=False)
+    monkeypatch.setattr(stripe.checkout.Session, "list", _list_checkout_sessions, raising=False)
+    monkeypatch.setattr(stripe.checkout.Session, "expire", _expire_checkout_session, raising=False)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "create", _create_schedule, raising=False)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "retrieve", _retrieve_schedule, raising=False)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "modify", _modify_schedule, raising=False)
+    monkeypatch.setattr(stripe.SubscriptionSchedule, "release", _release_schedule, raising=False)
 
     # Ensure stripe.api_key is non-empty so routes don't 400 with "not configured".
     monkeypatch.setattr(stripe, "api_key", "sk_test_fake", raising=False)
