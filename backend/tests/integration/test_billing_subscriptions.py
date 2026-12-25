@@ -569,3 +569,77 @@ async def test_change_plan_other_tenant_forbidden(
 def test_change_plan_requires_auth(client):
     r = client.post("/api/billing/change-plan", json={"restaurant_id": TENANT_A_ID, "plan": "pro"})
     assert r.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Stale billing status: the record says live, Stripe says otherwise
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "subs,expected",
+    [
+        ([], "canceled"),
+        ([_sub(status="canceled", created=100)], "canceled"),
+        ([_sub("sub_a", status="canceled", created=100), _sub("sub_b", status="incomplete_expired", created=200)],
+         "incomplete_expired"),
+    ],
+)
+async def test_change_plan_corrects_stale_active_record(
+    client, two_tenant_with_memberships, stripe_sdk_mock, patched_server_db, subs, expected
+):
+    await _set_restaurant(
+        patched_server_db, stripe_customer_id="cus_a", billing_status="active", plan="STARTER",
+        pending_plan_change={"plan": "STARTER", "effective_at": "2026-12-31T00:00:00+00:00"},
+    )
+    stripe_sdk_mock["subscriptions"].extend(subs)
+
+    r = _change(client, "pro")
+
+    assert r.status_code == 409
+    assert r.headers["X-Billing-Code"] == "subscription_ended"
+    assert "previous subscription has ended" in r.json()["detail"]
+    rest = await _restaurant(patched_server_db)
+    assert rest["billing_status"] == expected
+    assert "pending_plan_change" not in rest
+    assert "billing_lock_until" not in rest
+    assert stripe_sdk_mock["subscription_modify"] == []
+    assert stripe_sdk_mock["checkout_create"] == []
+
+
+async def test_change_plan_without_live_sub_and_record_not_live_is_no_subscription(
+    client, two_tenant_with_memberships, stripe_sdk_mock, patched_server_db
+):
+    await _set_restaurant(patched_server_db, stripe_customer_id="cus_a", billing_status="canceled")
+    stripe_sdk_mock["subscriptions"].append(_sub(status="canceled"))
+
+    r = _change(client, "pro")
+
+    assert r.headers["X-Billing-Code"] == "no_subscription"
+    assert (await _restaurant(patched_server_db))["billing_status"] == "canceled"
+
+
+async def test_checkout_corrects_stale_active_record_and_proceeds(
+    client, two_tenant_with_memberships, stripe_sdk_mock, patched_server_db
+):
+    await _set_restaurant(patched_server_db, stripe_customer_id="cus_a", billing_status="active")
+    stripe_sdk_mock["subscriptions"].append(_sub(status="canceled"))
+
+    r = _checkout(client, plan="pro")
+
+    assert r.status_code == 200
+    assert (await _restaurant(patched_server_db))["billing_status"] == "canceled"
+    # A returning customer: no second trial.
+    assert "trial_period_days" not in stripe_sdk_mock["checkout_create"][0]["subscription_data"]
+
+
+async def test_live_subscription_is_never_overwritten_by_sync(
+    client, two_tenant_with_memberships, stripe_sdk_mock, patched_server_db
+):
+    await _set_restaurant(patched_server_db, stripe_customer_id="cus_a", billing_status="active", plan="STARTER")
+    stripe_sdk_mock["subscriptions"].append(_sub(status="active", price=STARTER))
+
+    r = _change(client, "pro")
+
+    assert r.status_code == 200
+    assert (await _restaurant(patched_server_db))["billing_status"] == "active"

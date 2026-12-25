@@ -176,4 +176,30 @@ describe("BillingPage", () => {
     await screen.findByTestId("billing-page");
     await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringMatching(/weren't charged/)));
   });
+
+  it("stale Active record: after the server corrects it, the page offers Resubscribe", async () => {
+    let status = "active";
+    server.use(
+      http.get("*/api/restaurants/:id", ({ params }) =>
+        HttpResponse.json({ id: params.id, business_type: "restaurant", plan: "STARTER", billing_status: status })
+      ),
+      http.post("*/api/billing/change-plan", () => {
+        status = "canceled"; // the backend synced the record from Stripe
+        return HttpResponse.json(
+          { detail: "Your previous subscription has ended. Choose a plan to start a new one." },
+          { status: 409, headers: { "X-Billing-Code": "subscription_ended" } }
+        );
+      })
+    );
+    renderWithProviders(<Shell />, { initialEntries: ["/dashboard/billing"] });
+    await screen.findByTestId("billing-page");
+
+    await userEvent.click(button("pro"));
+    await userEvent.click(within(await screen.findByTestId("change-plan-dialog")).getByTestId("confirm-change-plan-btn"));
+
+    await waitFor(() => expect(button("pro")).toHaveTextContent("Resubscribe"));
+    expect(button("starter")).toHaveTextContent("Resubscribe");
+    expect(screen.getByTestId("billing-banner-none")).toHaveTextContent(/subscription has ended/);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/previous subscription has ended/));
+  });
 });

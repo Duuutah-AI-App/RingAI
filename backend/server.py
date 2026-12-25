@@ -5631,6 +5631,31 @@ def _raise_for_existing_subscription(live_subs: list, plan_name: str):
     )
 
 
+async def _sync_stale_billing_status(coll, restaurant: dict, subscriptions: list) -> bool:
+    """Stripe is the source of truth. When the customer has no live subscription
+    but the restaurant record still says it has one (a missed cancellation
+    webhook, or the old invoice.paid handler forcing "active"), correct the
+    record from Stripe. Returns True if the record was stale and was updated.
+    Without this the dashboard keeps showing "Active" and calls keep being
+    answered for a subscription that no longer exists."""
+    stored = (restaurant.get("billing_status") or "").lower()
+    if stored not in LIVE_SUBSCRIPTION_STATUSES:
+        return False
+    latest = max(subscriptions, key=lambda s: s.get("created") or 0, default=None)
+    new_status = _sub_status(latest) if latest else "canceled"
+    if new_status in LIVE_SUBSCRIPTION_STATUSES or not new_status:
+        new_status = "canceled"
+    await coll.update_one(
+        {"id": restaurant["id"]},
+        {"$set": {"billing_status": new_status}, "$unset": {"pending_plan_change": ""}},
+    )
+    logger.warning(
+        f"[Billing] Stale billing_status for {restaurant['id']}: record said {stored!r} "
+        f"but Stripe has no live subscription — corrected to {new_status!r}"
+    )
+    return True
+
+
 @api_router.post("/billing/create-checkout-session")
 async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[str, Any] = Depends(get_current_user)):
     restaurant = await ensure_restaurant_access(payload.restaurant_id, user)
@@ -5669,6 +5694,7 @@ async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[st
             live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
             if live:
                 _raise_for_existing_subscription(live, plan_name)
+            await _sync_stale_billing_status(lock_coll, restaurant, subscriptions)
             if any(_sub_status(s) != "incomplete_expired" for s in subscriptions):
                 had_subscription = True
             try:
@@ -5744,7 +5770,7 @@ async def change_billing_plan(payload: BillingChangePlanRequest, user: Dict[str,
         raise HTTPException(status_code=400, detail=f"Stripe price not configured for {target_plan}.")
     customer_id = restaurant.get("stripe_customer_id")
     if not customer_id:
-        raise _billing_conflict("no_subscription", "You don't have a subscription yet. Choose Get Started to subscribe.")
+        raise _billing_conflict("no_subscription", "You don't have a subscription yet. Choose a plan to subscribe.")
 
     lock_coll = await _acquire_billing_lock(restaurant["id"])
     if lock_coll is None:
@@ -5756,7 +5782,13 @@ async def change_billing_plan(payload: BillingChangePlanRequest, user: Dict[str,
             raise _stripe_unavailable("listing subscriptions", e)
         live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
         if not live:
-            raise _billing_conflict("no_subscription", "You don't have an active subscription. Choose Get Started to subscribe.")
+            restaurant = await lock_coll.find_one({"id": restaurant["id"]}, {"_id": 0}) or restaurant
+            if await _sync_stale_billing_status(lock_coll, restaurant, subscriptions):
+                raise _billing_conflict(
+                    "subscription_ended",
+                    "Your previous subscription has ended. Choose a plan to start a new one.",
+                )
+            raise _billing_conflict("no_subscription", "You don't have an active subscription. Choose a plan to subscribe.")
         if len(live) > 1:
             logger.error(f"[Billing] {restaurant['id']} has {len(live)} live subscriptions — plan change refused")
             raise _billing_conflict(
