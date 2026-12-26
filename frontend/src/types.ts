@@ -29,15 +29,6 @@ export interface TranscriptEntry {
   timestamp?: string;
 }
 
-/** Quality score parts; the score is their sum (max 35 + 25 + 15 + 15 + 10 = 100). */
-export interface ScoreBreakdown {
-  order_accuracy: number;
-  task_completion: number;
-  understanding: number;
-  flow: number;
-  tone: number;
-}
-
 /** The AI's one upsell suggestion on a call, backed by the confirmed order. */
 export interface CallUpsell {
   offered?: boolean;
@@ -51,7 +42,6 @@ export interface CallAnalysis {
   summary?: string;
   highlights?: string[];
   issues?: string[];
-  score_breakdown?: ScoreBreakdown;
   upsell?: CallUpsell;
 }
 

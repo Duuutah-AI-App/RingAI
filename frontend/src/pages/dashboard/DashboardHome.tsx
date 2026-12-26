@@ -9,9 +9,6 @@ import { toast } from "sonner";
 import type { DashboardStats } from "@/types";
 import { monthLabel } from "@/lib/months";
 
-export const QUALITY_RUBRIC_TEXT =
-  "Each call is scored out of 100: order accuracy 35, caller's goal met 25, understood first time 15, smooth flow 15, friendly tone 10.";
-
 function formatHour(h: unknown): string | null {
   if (h === null || h === undefined || h === "") return null;
   const n = Number(h);
@@ -207,7 +204,7 @@ const DashboardHome = () => {
 
             <div className="flex gap-9">
               <div><p className="font-display font-extrabold text-2xl">${revenue.toLocaleString()}</p><p className="text-xs text-ink-soft mt-0.5">Revenue</p></div>
-              <div><p className="font-display font-extrabold text-2xl">{quality}<span className="text-base text-ink-soft">/100</span></p><p className="text-xs text-ink-soft mt-0.5 cursor-help underline decoration-dotted underline-offset-2" title={QUALITY_RUBRIC_TEXT}>Quality{allTimeSuffix}</p></div>
+              <div><p className="font-display font-extrabold text-2xl">{quality}<span className="text-base text-ink-soft">/100</span></p><p className="text-xs text-ink-soft mt-0.5">Quality{allTimeSuffix}</p></div>
               <div><p className="font-display font-extrabold text-2xl">{escalated}</p><p className="text-xs text-ink-soft mt-0.5">Escalated{allTimeSuffix}</p></div>
             </div>
 

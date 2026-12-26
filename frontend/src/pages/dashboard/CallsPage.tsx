@@ -6,7 +6,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { getCall, getCalls } from "@/lib/api";
-import { SCORE_PARTS } from "@/lib/upsell";
 import { AlertTriangle, Bot, Calendar, CheckCircle2, ChevronLeft, ChevronRight, Clock, Download, Phone, Search, Sparkles, Star, User, XCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { motion } from "framer-motion";
@@ -425,25 +424,6 @@ const CallsPage = () => {
                       ) : (
                         <div className="mt-3">
                           <p className="text-sm text-ink-soft mb-3">{selectedCall.analysis_json.summary}</p>
-                          {selectedCall.analysis_json.score_breakdown && (
-                            <div className="mb-3 rounded-xl bg-[#FBF4EC] p-3" data-testid="score-breakdown">
-                              <p className="text-xs font-semibold mb-2">How the {selectedCall.quality_score}/100 score was worked out</p>
-                              <div className="space-y-1.5">
-                                {SCORE_PARTS.map((p) => {
-                                  const v = Number(selectedCall.analysis_json?.score_breakdown?.[p.key]) || 0;
-                                  return (
-                                    <div key={p.key} className="flex items-center gap-2 text-xs">
-                                      <span className="w-40 shrink-0 text-ink-soft">{p.label}</span>
-                                      <span className="flex-1 h-1.5 rounded-full bg-line overflow-hidden">
-                                        <span className="block h-full bg-coral" style={{ width: `${(v / p.max) * 100}%` }} />
-                                      </span>
-                                      <span className="w-12 text-right font-medium">{v}/{p.max}</span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
                           {selectedCall.analysis_json.highlights?.length > 0 && <div className="mb-3"><p className="text-xs font-semibold text-[#2f7d5e] mb-1.5">Highlights</p><div className="flex flex-wrap gap-1.5">{selectedCall.analysis_json.highlights.map((h: string, i: number) => <span key={i} className="chip b-success">{h}</span>)}</div></div>}
                           {selectedCall.analysis_json.issues?.length > 0 && <div><p className="text-xs font-semibold text-[#a26d0d] mb-1.5">Issues</p><div className="flex flex-wrap gap-1.5">{selectedCall.analysis_json.issues.map((issue: string, i: number) => <span key={i} className="chip b-honey">{issue}</span>)}</div></div>}
                         </div>

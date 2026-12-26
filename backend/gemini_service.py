@@ -2709,21 +2709,11 @@ ANALYSIS_SYSTEM_PROMPT = """You are a call quality analyst. Analyze the transcri
 
 IMPORTANT: Return ONLY valid JSON, no markdown, no explanations.
 
-Required JSON format (values shown are EXAMPLES ONLY — score the real call):
-{"score_breakdown":{"order_accuracy":<0-35>,"task_completion":<0-25>,"understanding":<0-15>,"flow":<0-15>,"tone":<0-10>},"order_accuracy":"<accurate|minor_issues|inaccurate>","detected_language":"<ISO code>","upsell":{"offered_item":"<menu item name or null>","accepted":<true|false>},"issues":[],"highlights":[],"menu_suggestions":[],"rule_suggestions":[],"summary":"<one sentence>"}
+Required JSON format (values shown are EXAMPLES ONLY — calculate the real score based on the call):
+{"quality_score":<integer 1-100>,"order_accuracy":"<accurate|minor_issues|inaccurate>","detected_language":"<ISO code>","upsell":{"offered_item":"<menu item name or null>","accepted":<true|false>},"issues":[],"highlights":[],"menu_suggestions":[],"rule_suggestions":[],"summary":"<one sentence>"}
 
 Rules:
-- score_breakdown — score EACH part on its own scale, using only what happened in the call:
-  - order_accuracy (0-35): the final order (items, quantities, modifiers, pickup/delivery) matches what
-    the customer asked for. 35 = exact; subtract for each wrong, missing or invented item or detail.
-    If the caller placed no order, score whether the AI's answers were correct (35 = all correct).
-  - task_completion (0-25): the caller's goal was met — order placed, reservation booked, question
-    answered, or correctly handed to staff when the AI could not help. 0 = caller left without it.
-  - understanding (0-15): the AI understood the caller first time. Subtract for each time the caller
-    had to repeat or correct something, or the AI misheard an item.
-  - flow (0-15): the call moved efficiently — no loops, no repeated questions, no long dead ends,
-    the readback was given before confirming.
-  - tone (0-10): friendly and natural, never rude, never talked over the caller.
+- quality_score: integer 1-100
 - order_accuracy: "accurate", "minor_issues", or "inaccurate"
 - detected_language: ISO 639-1 code (en, es, zh, hi, ur, pa, ko, ja, fr, de, pt, vi, tl, ar, ru)
   Detect from the CUSTOMER's speech, not the AI's. Default to "en" if unclear or mixed.
@@ -2803,7 +2793,7 @@ async def analyse_call_transcript(
             contents=f"TRANSCRIPT:\n{transcript_text}{menu_context}",
             config=types.GenerateContentConfig(
                 system_instruction=ANALYSIS_SYSTEM_PROMPT,
-                max_output_tokens=900,
+                max_output_tokens=800,
                 response_mime_type="application/json",  # JSON mode (optional)
                 thinking_config=_thinking_config("low"),
             ),
@@ -2826,13 +2816,7 @@ async def analyse_call_transcript(
                 logger.error(f"JSON extraction failed completely. Raw: {raw_text[:200]}")
                 return _mock_call_analysis(transcript, order_json)
 
-        breakdown = _clean_score_breakdown(result.get("score_breakdown"))
-        if breakdown is not None:
-            result["score_breakdown"] = breakdown
-            result["quality_score"] = max(1, min(100, sum(breakdown.values())))
-        else:
-            result.pop("score_breakdown", None)
-            result["quality_score"] = max(1, min(100, int(result.get("quality_score", 85))))
+        result["quality_score"] = max(1, min(100, int(result.get("quality_score", 85))))
         result["upsell"] = _resolve_upsell(result.get("upsell"), order_json)
         result["order_accuracy"] = result.get("order_accuracy", "accurate")
         result["detected_language"] = result.get("detected_language", "en")
@@ -2852,29 +2836,6 @@ async def analyse_call_transcript(
     except Exception as e:
         logger.error(f"Gemini analysis error: {e}")
         return _mock_call_analysis(transcript, order_json)
-
-
-# Quality rubric: the score is the sum of these parts, each capped at its maximum.
-QUALITY_RUBRIC = {
-    "order_accuracy": 35,
-    "task_completion": 25,
-    "understanding": 15,
-    "flow": 15,
-    "tone": 10,
-}
-
-
-def _clean_score_breakdown(raw: Any) -> Optional[Dict[str, int]]:
-    """Clamp each rubric part to its range. None if the model gave no usable breakdown."""
-    if not isinstance(raw, dict):
-        return None
-    cleaned: Dict[str, int] = {}
-    for part, cap in QUALITY_RUBRIC.items():
-        try:
-            cleaned[part] = max(0, min(cap, int(round(float(raw.get(part))))))
-        except (TypeError, ValueError):
-            return None
-    return cleaned
 
 
 def _norm_item_name(name: Any) -> str:

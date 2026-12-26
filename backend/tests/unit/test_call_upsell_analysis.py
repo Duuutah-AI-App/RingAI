@@ -1,5 +1,5 @@
-"""Post-call analysis: the quality score is the sum of a fixed rubric, and the
-upsell record is backed by the confirmed order (never a model-made-up price)."""
+"""Post-call analysis: the upsell record is backed by the confirmed order (never a
+model-made-up price), and the quality score is still the model's own 1-100 number."""
 from __future__ import annotations
 
 import json
@@ -26,38 +26,15 @@ ORDER = {
     "total": 1900,
 }
 TRANSCRIPT = [{"role": "customer", "text": "one chicken burger"}, {"role": "ai", "text": "Want a mango lassi?"}]
-FULL = {"order_accuracy": 35, "task_completion": 25, "understanding": 15, "flow": 15, "tone": 10}
+FULL = 90  # quality_score; irrelevant to the upsell tests
 
 
-# --- rubric ---------------------------------------------------------------
+# --- quality score unchanged ----------------------------------------------
 
-async def test_score_is_the_sum_of_the_rubric(monkeypatch):
+async def test_quality_score_is_the_models_number(monkeypatch):
     from gemini_service import analyse_call_transcript
 
-    _patch_gemini(monkeypatch, {
-        "score_breakdown": {"order_accuracy": 30, "task_completion": 25, "understanding": 8, "flow": 10, "tone": 9},
-        "order_accuracy": "minor_issues", "summary": "ok",
-    })
-    result = await analyse_call_transcript(TRANSCRIPT, ORDER)
-    assert result["quality_score"] == 82
-    assert result["score_breakdown"]["understanding"] == 8
-
-
-async def test_each_part_is_clamped_to_its_maximum(monkeypatch):
-    from gemini_service import analyse_call_transcript
-
-    _patch_gemini(monkeypatch, {
-        "score_breakdown": {"order_accuracy": 90, "task_completion": -5, "understanding": "12", "flow": 15.4, "tone": 10},
-    })
-    result = await analyse_call_transcript(TRANSCRIPT, ORDER)
-    assert result["score_breakdown"] == {"order_accuracy": 35, "task_completion": 0, "understanding": 12, "flow": 15, "tone": 10}
-    assert result["quality_score"] == 72
-
-
-async def test_missing_breakdown_falls_back_to_a_plain_score(monkeypatch):
-    from gemini_service import analyse_call_transcript
-
-    _patch_gemini(monkeypatch, {"quality_score": 64, "score_breakdown": {"order_accuracy": "x"}})
+    _patch_gemini(monkeypatch, {"quality_score": 64, "summary": "ok"})
     result = await analyse_call_transcript(TRANSCRIPT, ORDER)
     assert result["quality_score"] == 64
     assert "score_breakdown" not in result
@@ -68,7 +45,7 @@ async def test_missing_breakdown_falls_back_to_a_plain_score(monkeypatch):
 async def test_accepted_upsell_is_priced_from_the_order_line(monkeypatch):
     from gemini_service import analyse_call_transcript
 
-    _patch_gemini(monkeypatch, {"score_breakdown": FULL, "upsell": {"offered_item": "mango lassi", "accepted": True}})
+    _patch_gemini(monkeypatch, {"quality_score": FULL, "upsell": {"offered_item": "mango lassi", "accepted": True}})
     result = await analyse_call_transcript(TRANSCRIPT, ORDER)
     assert result["upsell"] == {"offered": True, "item": "Mango Lassi", "accepted": True, "revenue_cents": 900}
 
@@ -76,7 +53,7 @@ async def test_accepted_upsell_is_priced_from_the_order_line(monkeypatch):
 async def test_declined_upsell_is_offered_but_earns_nothing(monkeypatch):
     from gemini_service import analyse_call_transcript
 
-    _patch_gemini(monkeypatch, {"score_breakdown": FULL, "upsell": {"offered_item": "Gulab Jamun", "accepted": False}})
+    _patch_gemini(monkeypatch, {"quality_score": FULL, "upsell": {"offered_item": "Gulab Jamun", "accepted": False}})
     result = await analyse_call_transcript(TRANSCRIPT, ORDER)
     assert result["upsell"] == {"offered": True, "item": "Gulab Jamun", "accepted": False, "revenue_cents": 0}
 
@@ -85,7 +62,7 @@ async def test_accepted_but_not_in_the_order_does_not_count(monkeypatch):
     """The model says "accepted", but the item never reached the order: no revenue."""
     from gemini_service import analyse_call_transcript
 
-    _patch_gemini(monkeypatch, {"score_breakdown": FULL, "upsell": {"offered_item": "Gulab Jamun", "accepted": True}})
+    _patch_gemini(monkeypatch, {"quality_score": FULL, "upsell": {"offered_item": "Gulab Jamun", "accepted": True}})
     result = await analyse_call_transcript(TRANSCRIPT, ORDER)
     assert result["upsell"]["accepted"] is False
     assert result["upsell"]["revenue_cents"] == 0
@@ -95,7 +72,7 @@ async def test_accepted_but_not_in_the_order_does_not_count(monkeypatch):
 async def test_no_upsell_offered(monkeypatch, upsell):
     from gemini_service import analyse_call_transcript
 
-    _patch_gemini(monkeypatch, {"score_breakdown": FULL, "upsell": upsell})
+    _patch_gemini(monkeypatch, {"quality_score": FULL, "upsell": upsell})
     result = await analyse_call_transcript(TRANSCRIPT, ORDER)
     assert result["upsell"] == {"offered": False, "item": None, "accepted": False, "revenue_cents": 0}
 

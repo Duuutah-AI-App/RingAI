@@ -188,10 +188,4 @@ describe("DashboardHome upsell card", () => {
     expect(await screen.findByText(/AI upselling is a Pro feature/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /upgrade/i })).toHaveAttribute("href", "/dashboard/billing");
   });
-
-  it("explains how the quality score is worked out", async () => {
-    renderWithProviders(<Shell />);
-    const label = await screen.findByText(/^Quality/);
-    expect(label).toHaveAttribute("title", expect.stringContaining("order accuracy 35"));
-  });
 });
