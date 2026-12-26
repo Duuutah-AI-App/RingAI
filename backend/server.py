@@ -623,7 +623,40 @@ class RestaurantCreate(RestaurantBase):
     pass
 
 
+# Fields of RestaurantCreate that a client may not choose; create_restaurant
+# resets them to these values. They are set later by number provisioning, POS
+# connect, Stripe Connect and onboarding/activation.
+SERVER_OWNED_CREATE_DEFAULTS: Dict[str, Any] = {
+    "phone_number": None,
+    "pos_type": None,
+    "pos_env": "sandbox",
+    "last_pos_sync": None,
+    "clover_api_token": None,
+    "clover_merchant_id": None,
+    "square_access_token": None,
+    "square_location_id": None,
+    "toast_client_id": None,
+    "toast_client_secret": None,
+    "toast_restaurant_guid": None,
+    "prepayment_enabled": False,
+    "stripe_account_id": None,
+    "stripe_connect_status": None,
+    "status": "draft",
+    "onboarding_step": 1,
+}
+
+
 class RestaurantUpdate(BaseModel):
+    """Fields an owner may edit from the dashboard (PUT /restaurants/{id}).
+
+    Only profile and service settings belong here. Billing, subscription, plan,
+    activation and onboarding state, the AI phone number (incoming calls are
+    routed by it), POS credentials and Stripe Connect are set by the server's own
+    flows (checkout and Stripe webhooks, number provisioning, POS connect), never
+    by the client. Any other field in the request body is ignored.
+    """
+    model_config = ConfigDict(extra="ignore")
+
     name: Optional[str] = None
     cuisine_type: Optional[str] = None
 
@@ -634,7 +667,6 @@ class RestaurantUpdate(BaseModel):
     business_phone: Optional[str] = None
     website: Optional[str] = None
 
-    phone_number: Optional[str] = None
     timezone: Optional[str] = None
     address: Optional[str] = None
     primary_language: Optional[str] = None
@@ -656,33 +688,6 @@ class RestaurantUpdate(BaseModel):
     reservation_slot_duration: Optional[int] = None
     reservation_max_per_slot: Optional[int] = None
     reservation_advance_booking_days: Optional[int] = None
-
-    status: Optional[str] = None
-    onboarding_step: Optional[int] = None
-    is_active: Optional[bool] = None
-
-    stripe_customer_id: Optional[str] = None
-    stripe_subscription_id: Optional[str] = None
-    billing_status: Optional[str] = None
-    phone_number_id: Optional[str] = None
-    square_connected: Optional[bool] = None
-    onboarding_completed_at: Optional[str] = None
-    pos_type: Optional[str] = None
-    pos_env: Optional[str] = None
-    last_pos_sync: Optional[str] = None
-    clover_api_token: Optional[str] = None
-    clover_merchant_id: Optional[str] = None
-    square_access_token: Optional[str] = None
-    square_location_id: Optional[str] = None
-    # Toast POS credentials
-    toast_client_id: Optional[str] = None
-    toast_client_secret: Optional[str] = None
-    toast_restaurant_guid: Optional[str] = None
-    # SMS payment link option
-    prepayment_enabled: Optional[bool] = None
-    # Stripe Connect (order prepayment)
-    stripe_account_id: Optional[str] = None
-    stripe_connect_status: Optional[str] = None
 
 
 class Restaurant(RestaurantBase):
@@ -1304,6 +1309,10 @@ async def select_restaurant(data: RestaurantSelection, user: Dict[str, Any] = De
 @api_router.post("/restaurants", response_model=Restaurant)
 async def create_restaurant(data: RestaurantCreate, user: Dict[str, Any] = Depends(get_current_user)):
     restaurant_data = data.model_dump()
+    # The client only supplies the business profile. Server-owned fields (the AI
+    # phone number calls are routed by, POS credentials, Stripe Connect, the
+    # lifecycle) always start from their defaults, whatever the request says.
+    restaurant_data.update(SERVER_OWNED_CREATE_DEFAULTS)
 
     # Normalize the two phones now stored on the Restaurant document so that
     # the distinctness check (and downstream lookups) compare canonical forms.
@@ -5283,7 +5292,14 @@ async def _on_call_complete_impl(
         try:
             await _record_call_for_billing(restaurant, restaurant_id, call_sid)
         except Exception as e:
-            logger.warning(f"[{call_sid}] Overage billing failed (non-critical): {e}")
+            # Revenue is lost if this fails, so say which restaurant and why.
+            if _is_missing_customer(e):
+                logger.error(
+                    f"[{call_sid}] Overage NOT billed for restaurant {restaurant_id}: its Stripe customer "
+                    f"{restaurant.get('stripe_customer_id')} does not exist in this Stripe account"
+                )
+            else:
+                logger.error(f"[{call_sid}] Overage NOT billed for restaurant {restaurant_id}: {type(e).__name__}: {e}")
 
         # CRM: upsert customer profile (PRO only)
         customer_name = None
@@ -5620,6 +5636,50 @@ def _stripe_unavailable(action: str, exc: Exception) -> HTTPException:
     )
 
 
+BILLING_RESET_MESSAGE = (
+    "Your billing account needs to be set up again. Choose a plan below to subscribe."
+)
+
+
+def _is_missing_customer(exc: Exception) -> bool:
+    """Stripe says the stored customer doesn't exist in this Stripe account
+    (deleted, a test-mode ID, or created under a different account's key)."""
+    if not isinstance(exc, stripe.InvalidRequestError):
+        return False
+    if getattr(exc, "code", None) == "resource_missing" and getattr(exc, "param", None) in (None, "customer"):
+        return "customer" in str(exc).lower()
+    return "no such customer" in str(exc).lower()
+
+
+async def _forget_missing_customer(coll, restaurant: dict, exc: Exception) -> None:
+    """Unlink a Stripe customer that doesn't exist in this Stripe account, so the
+    owner can subscribe again instead of being stuck on an error.
+
+    The old IDs are kept in stripe_missing_customer_ids for follow-up, and
+    subscription_started_at is kept so a returning customer gets no second trial.
+    """
+    old_customer = restaurant.get("stripe_customer_id")
+    stored = (restaurant.get("billing_status") or "").lower()
+    logger.error(
+        f"[Billing] Stripe customer {old_customer} for {restaurant['id']} does not exist in this "
+        f"Stripe account ({exc}). Unlinking it (record said billing_status={stored!r}). "
+        "If many restaurants hit this, check that STRIPE_SECRET_KEY is the right account."
+    )
+    update: Dict[str, Any] = {
+        "$set": {"billing_status": "none"},
+        "$unset": {
+            "stripe_customer_id": "",
+            "stripe_subscription_id": "",
+            "pending_plan_change": "",
+            "trial_ends_at": "",
+            "stripe_duplicate_subscription_ids": "",
+        },
+    }
+    if old_customer:
+        update["$addToSet"] = {"stripe_missing_customer_ids": old_customer}
+    await coll.update_one({"id": restaurant["id"]}, update)
+
+
 def _sub_status(sub) -> str:
     return (sub.get("status") or "").lower()
 
@@ -5747,13 +5807,21 @@ async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[st
         customer_id = restaurant.get("stripe_customer_id")
         had_subscription = bool(restaurant.get("subscription_started_at"))
 
+        subscriptions = None
         if customer_id:
             # Stripe is the source of truth: fail closed if it can't be checked,
             # rather than risk creating a second subscription.
             try:
                 subscriptions = await _list_customer_subscriptions(customer_id)
             except Exception as e:
-                raise _stripe_unavailable("listing subscriptions", e)
+                if not _is_missing_customer(e):
+                    raise _stripe_unavailable("listing subscriptions", e)
+                # The customer doesn't exist in this Stripe account, so it has
+                # no subscriptions here: start again with a fresh customer.
+                await _forget_missing_customer(lock_coll, restaurant, e)
+                customer_id = None
+
+        if customer_id:
             live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
             if live:
                 _raise_for_existing_subscription(live, plan_name)
@@ -5765,12 +5833,15 @@ async def create_checkout_session(payload: BillingCheckoutRequest, user: Dict[st
             except Exception as e:
                 raise _stripe_unavailable("expiring earlier checkout sessions", e)
         else:
-            customer = await asyncio.to_thread(
-                stripe.Customer.create,
-                email=restaurant.get("billing_email") or restaurant.get("owner_email"),
-                name=restaurant.get("owner_name") or restaurant.get("name"),
-                metadata={"restaurant_id": restaurant["id"]},
-            )
+            try:
+                customer = await asyncio.to_thread(
+                    stripe.Customer.create,
+                    email=restaurant.get("billing_email") or restaurant.get("owner_email"),
+                    name=restaurant.get("owner_name") or restaurant.get("name"),
+                    metadata={"restaurant_id": restaurant["id"]},
+                )
+            except Exception as e:
+                raise _stripe_unavailable("creating the customer", e)
             customer_id = customer["id"]
             await lock_coll.update_one(
                 {"id": restaurant["id"]},
@@ -5842,7 +5913,10 @@ async def change_billing_plan(payload: BillingChangePlanRequest, user: Dict[str,
         try:
             subscriptions = await _list_customer_subscriptions(customer_id)
         except Exception as e:
-            raise _stripe_unavailable("listing subscriptions", e)
+            if not _is_missing_customer(e):
+                raise _stripe_unavailable("listing subscriptions", e)
+            await _forget_missing_customer(lock_coll, restaurant, e)
+            raise _billing_conflict("billing_reset", BILLING_RESET_MESSAGE)
         live = [s for s in subscriptions if _sub_status(s) in LIVE_SUBSCRIPTION_STATUSES]
         if not live:
             restaurant = await lock_coll.find_one({"id": restaurant["id"]}, {"_id": 0}) or restaurant
@@ -5982,10 +6056,24 @@ async def create_billing_portal(payload: BillingPortalRequest, user: Dict[str, A
         raise HTTPException(status_code=400, detail="No active subscription. Please choose a plan first.")
 
     frontend_url = get_frontend_url()
-    portal_session = stripe.billing_portal.Session.create(
-        customer=customer_id,
-        return_url=f"{frontend_url}/dashboard/billing",
-    )
+    try:
+        portal_session = await asyncio.to_thread(
+            stripe.billing_portal.Session.create,
+            customer=customer_id,
+            return_url=f"{frontend_url}/dashboard/billing",
+        )
+    except Exception as e:
+        if _is_missing_customer(e):
+            for coll in _billing_collections():
+                if await coll.find_one({"id": restaurant["id"]}, {"_id": 1}):
+                    await _forget_missing_customer(coll, restaurant, e)
+                    break
+            raise _billing_conflict("billing_reset", BILLING_RESET_MESSAGE)
+        logger.error(f"[Billing] Stripe call failed while opening the billing portal: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="We couldn't open Manage Subscription right now. Please try again in a moment.",
+        )
 
     return {"portal_url": portal_session.url}
 
@@ -6012,7 +6100,10 @@ async def list_invoices(restaurant_id: str = Query(...), user: Dict[str, Any] = 
             if inv.status in ("paid", "open", "uncollectible")
         ][:12]}
     except Exception as e:
-        logger.warning(f"[Billing] Invoice list failed: {e}")
+        if _is_missing_customer(e):
+            logger.error(f"[Billing] Invoice list: Stripe customer {customer_id} for {restaurant['id']} does not exist in this Stripe account")
+        else:
+            logger.warning(f"[Billing] Invoice list failed: {e}")
         return {"invoices": []}
 
 

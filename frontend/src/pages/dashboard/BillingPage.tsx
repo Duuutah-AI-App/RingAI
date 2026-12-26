@@ -185,6 +185,7 @@ const BillingPage = () => {
       window.location.href = url;
     } catch (err) {
       toast.error(getApiErrorMessage(err, "Failed to open billing portal"));
+      if (isConflict(err)) fetchRestaurant(); // billing was reset; show the plans to subscribe
     }
   };
 

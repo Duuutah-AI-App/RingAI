@@ -28,7 +28,10 @@ pytestmark = pytest.mark.integration
 # ---------------------------------------------------------------------------
 
 
-async def test_create_restaurant_rejects_duplicate_phones(client, mock_clerk, patched_server_db):
+async def test_create_restaurant_ignores_client_ai_number(client, mock_clerk, patched_server_db):
+    """The AI phone number is assigned by number provisioning, never by the
+    client, so a create request can't collide with it (or claim another
+    restaurant's number). Later business_phone edits are still checked against it."""
     response = client.post(
         "/api/restaurants",
         headers={"Authorization": "Bearer tenant_a"},
@@ -38,9 +41,10 @@ async def test_create_restaurant_rejects_duplicate_phones(client, mock_clerk, pa
             "business_phone": "+15551112222",
         },
     )
-    assert response.status_code == 400
-    detail = response.json()["detail"]
-    assert "phone_number" in detail and "business_phone" in detail
+    assert response.status_code == 200, response.text
+    saved = await patched_server_db.restaurants.find_one({"id": response.json()["id"]}, {"_id": 0})
+    assert saved.get("phone_number") is None
+    assert saved["business_phone"] == "+15551112222"
 
 
 # ---------------------------------------------------------------------------
@@ -73,13 +77,13 @@ async def test_update_restaurant_normalizes_input_to_e164(
     response = client.put(
         f"/api/restaurants/{TENANT_A_ID}",
         headers={"Authorization": "Bearer tenant_a"},
-        json={"phone_number": "(815) 693-2226"},
+        json={"business_phone": "(815) 693-2226"},
     )
     assert response.status_code == 200
     saved = await patched_server_db.restaurants.find_one(
         {"id": TENANT_A_ID}, {"_id": 0}
     )
-    assert saved["phone_number"] == "+18156932226"
+    assert saved["business_phone"] == "+18156932226"
 
 
 async def test_update_restaurant_partial_update_does_not_validate_phones(
