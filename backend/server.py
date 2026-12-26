@@ -24,6 +24,7 @@ from bson import ObjectId
 import uuid
 import random
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import stripe
 
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
@@ -45,7 +46,7 @@ logger = logging.getLogger(__name__)
 PLAN_CONFIG = {
     "STARTER": {
         "price_env": "STRIPE_PRICE_STARTER",
-        "monthly_call_limit": 500,
+        "monthly_call_limit": 400,
         "overage_per_call_cents": 40,
         "max_call_duration_sec": 180,
         "warn_at_sec": 150,
@@ -61,7 +62,7 @@ PLAN_CONFIG = {
     },
     "PRO": {
         "price_env": "STRIPE_PRICE_PRO",
-        "monthly_call_limit": 1000,
+        "monthly_call_limit": 800,
         "overage_per_call_cents": 35,
         "max_call_duration_sec": None,
         "warn_at_sec": None,
@@ -119,7 +120,9 @@ async def _record_call_for_billing(restaurant: dict, restaurant_id: str, call_si
     if _new_count is None:
         _new_count = restaurant.get("monthly_call_count", 0) + 1
 
-    _call_limit = restaurant.get("monthly_call_limit", 500)
+    # The stored limit is the plan's allowance when the subscription last synced;
+    # fall back to the plan's current allowance when it was never stored.
+    _call_limit = restaurant.get("monthly_call_limit") or get_plan_features(restaurant.get("plan"))["monthly_call_limit"]
     _cust_id = restaurant.get("stripe_customer_id")
     if restaurant.get("billing_status") == "active" and _cust_id and _new_count > _call_limit:
         _plan = restaurant.get("plan", "STARTER")
@@ -3121,9 +3124,65 @@ async def get_call(call_id: str, user: Dict[str, Any] = Depends(get_current_user
 # ANALYTICS / DASHBOARD ENDPOINTS
 # ============================================================
 
+def _month_key_in_tz(iso: Optional[str], tz_name: Optional[str]) -> Optional[str]:
+    """The "YYYY-MM" calendar month an ISO timestamp falls in, in the restaurant's time zone."""
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        dt = dt.astimezone(ZoneInfo(tz_name)) if tz_name else dt
+    except (ZoneInfoNotFoundError, ValueError):
+        pass
+    return dt.strftime("%Y-%m")
+
+
+def _upsell_month_stats(calls: List[Dict[str, Any]], tz_name: Optional[str], now: datetime) -> Dict[str, Any]:
+    """Upsells in the current calendar month (restaurant time zone); starts at 0 on the 1st.
+
+    Revenue counts only accepted upsells on orders that reached the restaurant
+    (a DISPATCH_FAILED order wasn't earned), priced from the order line itself.
+    """
+    month = _month_key_in_tz(now.isoformat(), tz_name)
+    offered = accepted = revenue = 0
+    by_item: Dict[str, Dict[str, int]] = {}
+    for c in calls:
+        if _month_key_in_tz(c.get("started_at"), tz_name) != month:
+            continue
+        up = (c.get("analysis_json") or {}).get("upsell") or {}
+        if not up.get("offered"):
+            continue
+        offered += 1
+        order = c.get("order_json") or {}
+        if not up.get("accepted") or (isinstance(order, dict) and order.get("state") == "DISPATCH_FAILED"):
+            continue
+        accepted += 1
+        cents = int(up.get("revenue_cents") or 0)
+        revenue += cents
+        name = up.get("item") or "Unknown"
+        entry = by_item.setdefault(name, {"count": 0, "revenue_cents": 0})
+        entry["count"] += 1
+        entry["revenue_cents"] += cents
+    top = sorted(
+        ({"name": k, **v} for k, v in by_item.items()),
+        key=lambda x: (-x["revenue_cents"], -x["count"]),
+    )[:5]
+    return {
+        "upsell_month": month,
+        "upsell_offered_this_month": offered,
+        "upsell_accepted_this_month": accepted,
+        "upsell_revenue_this_month": revenue,
+        "upsell_top_items": top,
+    }
+
+
 @api_router.get("/restaurants/{restaurant_id}/analytics/summary")
 async def get_analytics_summary(restaurant_id: str, user: Dict[str, Any] = Depends(get_current_user)):
-    await ensure_restaurant_access(restaurant_id, user)
+    restaurant = await ensure_restaurant_access(restaurant_id, user)
 
     now = datetime.now(timezone.utc)
     week_ago = now - timedelta(days=7)
@@ -3213,6 +3272,9 @@ async def get_analytics_summary(restaurant_id: str, user: Dict[str, Any] = Depen
                 item_counts[name] = item_counts.get(name, 0) + item.get("quantity", 1)
     top_items = sorted([{"name": k, "count": v} for k, v in item_counts.items()], key=lambda x: -x["count"])[:10]
 
+    upsell = _upsell_month_stats(all_calls, (restaurant or {}).get("timezone"), now)
+    upsell["upsell_enabled"] = bool(get_plan_features((restaurant or {}).get("plan"))["upsell_enabled"])
+
     recent = sorted(all_calls, key=lambda x: x.get("started_at", ""), reverse=True)[:5]
     recent_calls = [{
         "id": c.get("id"),
@@ -3251,6 +3313,7 @@ async def get_analytics_summary(restaurant_id: str, user: Dict[str, Any] = Depen
         "hourly_distribution": hourly_data,
         "top_items": top_items,
         "recent_calls": recent_calls,
+        **upsell,
     }
 
 
@@ -6288,6 +6351,11 @@ async def stripe_webhook(request: Request):
                 logger.warning(f"[Stripe] Ignoring paid invoice of subscription {subscription_id} for {rest.get('id')}")
                 continue
             fields: Dict[str, Any] = {"monthly_call_count": 0}
+            # A renewal starts a new allowance period: bring the stored limit up
+            # to the plan's current allowance (plan limits can change between
+            # periods; existing subscribers move over at renewal, never mid-month).
+            if data.get("billing_reason") == "subscription_cycle" and rest.get("plan"):
+                fields["monthly_call_limit"] = get_plan_features(rest.get("plan"))["monthly_call_limit"]
             # A paid invoice recovers a payment problem. It must not turn a trial
             # into "active": Stripe sends a $0 invoice.paid when a trial starts.
             if (rest.get("billing_status") or "").lower() in PAYMENT_ISSUE_STATUSES:

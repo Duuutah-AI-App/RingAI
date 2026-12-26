@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { AlertTriangle, AudioLines, CheckCircle2, Download } from "lucide-react";
+import { AlertTriangle, AudioLines, CheckCircle2, Download, Sparkles } from "lucide-react";
 import { activateRestaurant, exportAnalytics, getAnalyticsSummary, getRestaurantId } from "@/lib/api";
 import { getApiErrorMessage } from "@/lib/errors";
 import { useAppSession } from "@/context/AppSessionContext";
 import { toast } from "sonner";
 import type { DashboardStats } from "@/types";
+import { monthLabel } from "@/lib/months";
+
+export const QUALITY_RUBRIC_TEXT =
+  "Each call is scored out of 100: order accuracy 35, caller's goal met 25, understood first time 15, smooth flow 15, friendly tone 10.";
 
 function formatHour(h: unknown): string | null {
   if (h === null || h === undefined || h === "") return null;
@@ -203,7 +207,7 @@ const DashboardHome = () => {
 
             <div className="flex gap-9">
               <div><p className="font-display font-extrabold text-2xl">${revenue.toLocaleString()}</p><p className="text-xs text-ink-soft mt-0.5">Revenue</p></div>
-              <div><p className="font-display font-extrabold text-2xl">{quality}<span className="text-base text-ink-soft">/100</span></p><p className="text-xs text-ink-soft mt-0.5">Quality{allTimeSuffix}</p></div>
+              <div><p className="font-display font-extrabold text-2xl">{quality}<span className="text-base text-ink-soft">/100</span></p><p className="text-xs text-ink-soft mt-0.5 cursor-help underline decoration-dotted underline-offset-2" title={QUALITY_RUBRIC_TEXT}>Quality{allTimeSuffix}</p></div>
               <div><p className="font-display font-extrabold text-2xl">{escalated}</p><p className="text-xs text-ink-soft mt-0.5">Escalated{allTimeSuffix}</p></div>
             </div>
 
@@ -235,6 +239,55 @@ const DashboardHome = () => {
               <p className="text-sm font-semibold">All clear</p>
               <p className="text-xs text-ink-soft mt-0.5">Nothing needs your attention right now.</p>
             </div>
+          </div>
+        )}
+      </section>
+
+      {/* UPSELL REVENUE — calendar month, starts at $0 on the 1st */}
+      <section>
+        <p className="eyebrow mb-4">AI upselling · {d.upsell_month ? monthLabel(d.upsell_month) : "this month"}</p>
+        {d.upsell_enabled ? (
+          <div className="dash-card card-hover p-5 flex flex-wrap items-start gap-x-10 gap-y-4">
+            <div className="flex items-start gap-3.5">
+              <span className="h-9 w-9 rounded-xl flex items-center justify-center b-success shrink-0"><Sparkles className="w-4 h-4" /></span>
+              <div>
+                <p className="font-display font-extrabold text-2xl" data-testid="upsell-revenue">${((Number(d.upsell_revenue_this_month) || 0) / 100).toFixed(2)}</p>
+                <p className="text-xs text-ink-soft mt-0.5">Extra revenue from items the AI suggested</p>
+              </div>
+            </div>
+            <div>
+              <p className="font-display font-extrabold text-2xl">
+                {Number(d.upsell_accepted_this_month) || 0}
+                <span className="text-base text-ink-soft"> / {Number(d.upsell_offered_this_month) || 0}</span>
+              </p>
+              <p className="text-xs text-ink-soft mt-0.5">
+                Suggestions accepted
+                {(Number(d.upsell_offered_this_month) || 0) > 0 &&
+                  ` (${Math.round(((Number(d.upsell_accepted_this_month) || 0) / (Number(d.upsell_offered_this_month) || 1)) * 100)}%)`}
+              </p>
+            </div>
+            {(d.upsell_top_items || []).length > 0 && (
+              <div className="min-w-[12rem]">
+                <p className="text-xs font-semibold text-ink-soft mb-1.5">Top upsold items</p>
+                <ul className="space-y-1">
+                  {(d.upsell_top_items || []).map((t) => (
+                    <li key={t.name} className="text-sm flex justify-between gap-6">
+                      <span>{t.name} <span className="text-ink-soft">×{t.count}</span></span>
+                      <span className="font-semibold">${(t.revenue_cents / 100).toFixed(2)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="dash-card p-5 flex items-center gap-3.5">
+            <span className="h-9 w-9 rounded-xl flex items-center justify-center b-coral shrink-0"><Sparkles className="w-4 h-4" /></span>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-semibold">AI upselling is a Pro feature</p>
+              <p className="text-xs text-ink-soft mt-0.5">On Pro, the AI suggests one extra item on each order, and you see the extra revenue here.</p>
+            </div>
+            <Link to="/dashboard/billing" className="text-xs font-semibold text-coral hover:text-coral-deep shrink-0">Upgrade →</Link>
           </div>
         )}
       </section>

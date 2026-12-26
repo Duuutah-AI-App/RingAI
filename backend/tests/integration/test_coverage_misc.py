@@ -246,7 +246,7 @@ def test_get_plan_features_starter():
     import server
 
     feats = server.get_plan_features("STARTER")
-    assert feats["monthly_call_limit"] == 500
+    assert feats["monthly_call_limit"] == 400
     assert feats["delivery_enabled"] is False
 
 
@@ -262,7 +262,7 @@ def test_get_plan_features_unknown_falls_back_to_starter():
     import server
 
     feats = server.get_plan_features("WHATEVER")
-    assert feats["monthly_call_limit"] == 500
+    assert feats["monthly_call_limit"] == 400
 
 
 def test_get_price_id_to_plan_map(monkeypatch):

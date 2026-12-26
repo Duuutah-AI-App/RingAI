@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { getCalls, getRestaurantId, refundOrder } from "@/lib/api";
+import { getCalls, getRestaurant, getRestaurantId, refundOrder } from "@/lib/api";
+import { currentMonthKey, monthKey, monthLabel, monthOptions } from "@/lib/months";
+import { isUpsellItem } from "@/lib/upsell";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { getApiErrorMessage } from "@/lib/errors";
@@ -52,6 +54,10 @@ const OrdersPage = () => {
   const [selectedOrder, setSelectedOrder] = useState<Call | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refunding, setRefunding] = useState(false);
+  // Totals are per calendar month in the restaurant's time zone; they start at $0
+  // on the 1st. The order list below still shows every order.
+  const [timeZone, setTimeZone] = useState<string | undefined>(undefined);
+  const [month, setMonth] = useState<string>(() => currentMonthKey());
 
   const PAGE_SIZE = 15;
 
@@ -81,10 +87,15 @@ const OrdersPage = () => {
         }
         return calls;
       };
-      const [completedCalls, escalatedCalls] = await Promise.all([
+      const [completedCalls, escalatedCalls, tz] = await Promise.all([
         fetchAllCalls("COMPLETED"),
         fetchAllCalls("ESCALATED"),
+        getRestaurant(restaurantId)
+          .then((r) => (r.data?.timezone as string | undefined) || undefined)
+          .catch(() => undefined),
       ]);
+      setTimeZone(tz);
+      setMonth(currentMonthKey(tz));
       const allCalls = [...completedCalls, ...escalatedCalls];
 
       const withOrders = allCalls.filter(
@@ -156,12 +167,17 @@ const OrdersPage = () => {
   // (or its delivery address couldn't be verified) — money not actually earned, so
   // it's excluded from revenue and the average. It still counts as an order the AI
   // captured, so Total Orders stays orders.length.
-  const fulfilledOrders = orders.filter(
+  const thisMonthKey = currentMonthKey(timeZone);
+  const months = monthOptions(orders.map((o) => monthKey(o.started_at, timeZone)), thisMonthKey);
+  const monthOrders = orders.filter((o) => monthKey(o.started_at, timeZone) === month);
+  const fulfilledOrders = monthOrders.filter(
     (o) => o.order_json?.state !== "DISPATCH_FAILED"
   );
+  const periodName = month === thisMonthKey ? "this month" : `in ${monthLabel(month)}`;
   const totalRevenue = fulfilledOrders.reduce((sum, o) => sum + (o.order_total || 0), 0);
   const avgOrder = fulfilledOrders.length > 0 ? totalRevenue / fulfilledOrders.length : 0;
-  const failedCount = orders.length - fulfilledOrders.length;
+  // The manual-entry banner counts failures from every month: an old one still needs entering.
+  const failedCount = orders.filter((o) => o.order_json?.state === "DISPATCH_FAILED").length;
 
   const handleRefund = async () => {
     if (!selectedOrder) return;
@@ -249,28 +265,44 @@ const OrdersPage = () => {
         </div>
       )}
 
-      {/* KPI cards */}
+      {/* KPI cards — one calendar month */}
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm font-semibold">{monthLabel(month)}</p>
+        <label className="flex items-center gap-2 text-sm text-ink-soft">
+          <span>Month</span>
+          <select
+            aria-label="Month"
+            className="border border-line bg-[#FFFDF9] rounded-xl px-3 py-1.5 text-sm text-ink"
+            value={month}
+            onChange={(e) => setMonth(e.target.value)}
+          >
+            {months.map((m) => (
+              <option key={m} value={m}>{monthLabel(m)}</option>
+            ))}
+          </select>
+        </label>
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="dash-card card-hover p-5">
           <span className="h-10 w-10 rounded-2xl flex items-center justify-center text-white bg-gradient-to-br from-[#F2763E] to-[#E8502E] icon-tile">
             <ShoppingBag className="w-[18px] h-[18px]" />
           </span>
-          <p className="font-display font-extrabold text-3xl mt-4">{orders.length}</p>
-          <p className="text-sm text-ink-soft">Total Orders</p>
+          <p className="font-display font-extrabold text-3xl mt-4">{monthOrders.length}</p>
+          <p className="text-sm text-ink-soft">Orders {periodName}</p>
         </div>
         <div className="dash-card card-hover p-5">
           <span className="h-10 w-10 rounded-2xl flex items-center justify-center text-white bg-gradient-to-br from-[#4FB089] to-[#3E9E78]" style={{ boxShadow: "0 10px 20px -8px rgba(62,158,120,.5)" }}>
             <DollarSign className="w-[18px] h-[18px]" />
           </span>
           <p className="font-display font-extrabold text-3xl mt-4">${(totalRevenue / 100).toFixed(2)}</p>
-          <p className="text-sm text-ink-soft">Total Revenue</p>
+          <p className="text-sm text-ink-soft">Revenue {periodName}</p>
         </div>
         <div className="dash-card card-hover p-5">
           <span className="h-10 w-10 rounded-2xl flex items-center justify-center text-white bg-gradient-to-br from-[#F6BE5C] to-[#F2A93B]" style={{ boxShadow: "0 10px 20px -8px rgba(242,169,59,.5)" }}>
             <Receipt className="w-[18px] h-[18px]" />
           </span>
           <p className="font-display font-extrabold text-3xl mt-4">${(avgOrder / 100).toFixed(2)}</p>
-          <p className="text-sm text-ink-soft">Average Order Value</p>
+          <p className="text-sm text-ink-soft">Average order {periodName}</p>
         </div>
       </div>
 
@@ -323,6 +355,17 @@ const OrdersPage = () => {
                   Failed — enter manually
                 </span>
               );
+              const upsell = order.analysis_json?.upsell;
+              const upsellChip = upsell?.accepted && upsell.item && (
+                <span
+                  className="chip b-success text-[10px] mt-1 block w-fit"
+                  title="The caller added this after the AI suggested it"
+                  data-testid="upsell-chip"
+                >
+                  Upsell: {upsell.item}
+                  {(upsell.revenue_cents || 0) > 0 && ` +$${((upsell.revenue_cents || 0) / 100).toFixed(2)}`}
+                </span>
+              );
               const typeChip = (
                 <span className={`chip ${isDelivery ? "bg-blue-500/10 text-blue-600" : "b-success"}`}>
                   {orderBaseLabel(order.order_json?.order_type)}
@@ -354,6 +397,7 @@ const OrdersPage = () => {
                       <div className="min-w-0">
                         <span className="chip b-coral font-mono">{getOrderNumber(order)}</span>
                         {failedChip}
+                        {upsellChip}
                       </div>
                       <span className="font-semibold text-[#2f7d5e] shrink-0" data-testid="order-total">{total}</span>
                     </div>
@@ -383,6 +427,7 @@ const OrdersPage = () => {
                     <div className="col-span-2">
                       <span className="chip b-coral font-mono">{getOrderNumber(order)}</span>
                       {failedChip}
+                      {upsellChip}
                     </div>
                     <div className="col-span-2 flex items-center gap-1.5 min-w-0">
                       <User className="w-3.5 h-3.5 text-ink-soft shrink-0" />
@@ -507,7 +552,12 @@ const OrdersPage = () => {
                               {item.quantity}×
                             </span>
                             <div className="min-w-0">
-                              <p className="text-sm font-medium">{item.name}</p>
+                              <p className="text-sm font-medium">
+                                {item.name}
+                                {isUpsellItem(selectedOrder, item.name) && (
+                                  <span className="chip b-success text-[10px] ml-1.5">Upsell</span>
+                                )}
+                              </p>
                               {item.modifiers?.length > 0 && (
                                 <p className="text-xs text-ink-soft">
                                   {item.modifiers.join(", ")}

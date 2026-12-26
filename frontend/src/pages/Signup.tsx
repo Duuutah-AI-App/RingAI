@@ -71,13 +71,13 @@ const Signup = () => {
             transition={{ duration: 0.5 }}
           >
             <Link to="/" className="flex items-center gap-2.5 mb-10">
-              <motion.div
-                className="w-9 h-9 rounded-xl bg-gradient-primary flex items-center justify-center"
+              <motion.img
+                src="/logo.png"
+                alt=""
+                className="h-9 w-auto rounded-lg"
                 whileHover={{ scale: 1.1, rotate: 5 }}
                 transition={{ type: "spring", stiffness: 300 }}
-              >
-                <Phone className="w-4 h-4 text-primary-foreground" />
-              </motion.div>
+              />
               <span className="font-display font-bold text-xl">
                 Duuutah <span className="text-coral">AI</span>
               </span>

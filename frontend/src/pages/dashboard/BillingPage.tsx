@@ -41,9 +41,9 @@ const plans = [
   {
     name: "Starter",
     price: 249,
-    calls: 500,
+    calls: 400,
     features: [
-      "500 AI calls/month ($0.40/call overage)",
+      "400 AI calls/month ($0.40/call overage)",
       "AI pickup order taking",
       "1 AI voice (default)",
       "1 language",
@@ -59,10 +59,10 @@ const plans = [
   {
     name: "Pro",
     price: 399,
-    calls: 1000,
+    calls: 800,
     features: [
       "Everything in Starter, plus:",
-      "1,000 AI calls/month ($0.35/call overage)",
+      "800 AI calls/month ($0.35/call overage)",
       "AI delivery order handling",
       "AI table reservations",
       "AI upselling during calls",
@@ -207,7 +207,10 @@ const BillingPage = () => {
   const trialEndsAt = restaurant?.trial_ends_at ? new Date(restaurant.trial_ends_at) : null;
   const trialDaysLeft = trialEndsAt ? Math.max(0, Math.ceil((trialEndsAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : 0;
   const callCount = restaurant?.monthly_call_count || 0;
-  const callLimit = restaurant?.monthly_call_limit || 500;
+  const callLimit =
+    restaurant?.monthly_call_limit ||
+    plans.find((p) => p.name.toLowerCase() === (restaurant?.plan || "").toLowerCase())?.calls ||
+    plans[0].calls;
   const usagePercent = callLimit > 0 ? Math.min(100, (callCount / callLimit) * 100) : 0;
 
   const statusChip =

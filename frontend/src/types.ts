@@ -29,11 +29,30 @@ export interface TranscriptEntry {
   timestamp?: string;
 }
 
+/** Quality score parts; the score is their sum (max 35 + 25 + 15 + 15 + 10 = 100). */
+export interface ScoreBreakdown {
+  order_accuracy: number;
+  task_completion: number;
+  understanding: number;
+  flow: number;
+  tone: number;
+}
+
+/** The AI's one upsell suggestion on a call, backed by the confirmed order. */
+export interface CallUpsell {
+  offered?: boolean;
+  item?: string | null;
+  accepted?: boolean;
+  revenue_cents?: number;
+}
+
 export interface CallAnalysis {
   analysis_available?: boolean;
   summary?: string;
   highlights?: string[];
   issues?: string[];
+  score_breakdown?: ScoreBreakdown;
+  upsell?: CallUpsell;
 }
 
 export interface Call {
@@ -91,6 +110,12 @@ export interface DashboardStats {
   daily_call_data?: ChartDatum[];
   monthly_call_data?: ChartDatum[];
   top_items?: TopItem[];
+  upsell_enabled?: boolean;
+  upsell_month?: string;
+  upsell_offered_this_month?: number;
+  upsell_accepted_this_month?: number;
+  upsell_revenue_this_month?: number;
+  upsell_top_items?: { name: string; count: number; revenue_cents: number }[];
   hourly_distribution?: HourlyDatum[];
 }
 

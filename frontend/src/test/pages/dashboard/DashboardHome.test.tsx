@@ -151,3 +151,47 @@ describe("DashboardHome page (Duuutah AI overview)", () => {
     );
   });
 });
+
+describe("DashboardHome upsell card", () => {
+  beforeEach(() => {
+    localStorage.setItem("ringai.activeRestaurantId", "tenant_a_restaurant");
+  });
+
+  it("shows this month's upsell revenue and acceptance on Pro", async () => {
+    server.use(
+      http.get("*/api/restaurants/:id/analytics/summary", () =>
+        HttpResponse.json({
+          ...SAMPLE_ANALYTICS_SUMMARY,
+          upsell_enabled: true,
+          upsell_month: "2026-12",
+          upsell_offered_this_month: 40,
+          upsell_accepted_this_month: 12,
+          upsell_revenue_this_month: 8400,
+          upsell_top_items: [{ name: "Mango Lassi", count: 7, revenue_cents: 3150 }],
+        })
+      )
+    );
+    renderWithProviders(<Shell />);
+    expect(await screen.findByTestId("upsell-revenue")).toHaveTextContent("$84.00");
+    expect(screen.getByText(/AI upselling · December 2026/)).toBeInTheDocument();
+    expect(screen.getByText(/Suggestions accepted \(30%\)/)).toBeInTheDocument();
+    expect(screen.getByText("$31.50")).toBeInTheDocument();
+  });
+
+  it("explains upselling is a Pro feature on Starter", async () => {
+    server.use(
+      http.get("*/api/restaurants/:id/analytics/summary", () =>
+        HttpResponse.json({ ...SAMPLE_ANALYTICS_SUMMARY, upsell_enabled: false })
+      )
+    );
+    renderWithProviders(<Shell />);
+    expect(await screen.findByText(/AI upselling is a Pro feature/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /upgrade/i })).toHaveAttribute("href", "/dashboard/billing");
+  });
+
+  it("explains how the quality score is worked out", async () => {
+    renderWithProviders(<Shell />);
+    const label = await screen.findByText(/^Quality/);
+    expect(label).toHaveAttribute("title", expect.stringContaining("order accuracy 35"));
+  });
+});

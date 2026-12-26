@@ -244,3 +244,44 @@ describe("CallsPage", () => {
     await waitFor(() => expect(observedSearch).toBe("Alice"));
   });
 });
+
+describe("CallsPage quality breakdown and upsell", () => {
+  beforeEach(() => {
+    localStorage.setItem("ringai.activeRestaurantId", "tenant_a_restaurant");
+  });
+
+  it("shows how the score adds up and the accepted upsell", async () => {
+    server.use(
+      http.get("*/api/restaurants/:id/calls", () => HttpResponse.json(SAMPLE_LIST)),
+      http.get("*/api/calls/call_1", () =>
+        HttpResponse.json({
+          id: "call_1",
+          caller_name: "Alice",
+          status: "COMPLETED",
+          quality_score: 82,
+          order_json: {
+            items: [{ name: "Mango Lassi", quantity: 2, subtotal: 900, modifiers: [] }],
+            total: 900,
+            order_type: "pickup",
+          },
+          analysis_json: {
+            analysis_available: true,
+            summary: "Order placed.",
+            score_breakdown: { order_accuracy: 30, task_completion: 25, understanding: 8, flow: 10, tone: 9 },
+            upsell: { offered: true, item: "Mango Lassi", accepted: true, revenue_cents: 900 },
+          },
+          transcript: [],
+        })
+      )
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<Shell />);
+    await user.click(await screen.findByTestId("call-row-call_1"));
+
+    const box = await screen.findByTestId("score-breakdown");
+    expect(within(box).getByText(/82\/100 score/)).toBeInTheDocument();
+    expect(within(box).getByText("30/35")).toBeInTheDocument();
+    expect(within(box).getByText("8/15")).toBeInTheDocument();
+    expect(screen.getByText(/was added after the AI suggested it \(\+\$9\.00\)/)).toBeInTheDocument();
+  });
+});
